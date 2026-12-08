@@ -97,9 +97,8 @@ use std::sync::Arc;
 
 pub use events::{
     CheckpointActionComputed, CheckpointEntrySource, CheckpointHintOutcome, CheckpointOutputStats,
-    CheckpointProcessingStats,
-    CheckpointWriteFailure, CheckpointWriteMode, CheckpointWriteOutcome, CheckpointWriteStats,
-    CheckpointWriteSuccess, ChecksumWriteFailure, ChecksumWriteOutcome,
+    CheckpointProcessingStats, CheckpointWriteFailure, CheckpointWriteMode, CheckpointWriteOutcome,
+    CheckpointWriteStats, CheckpointWriteSuccess, ChecksumWriteFailure, ChecksumWriteOutcome,
     ChecksumWriteResolutionMode, ChecksumWriteSuccess, CommitFailureReason, CrcReadFailure,
     CrcReadFailureReason, CrcReadSuccess, DomainMetadataLoadSuccess, JsonReadCompleted,
     LastCheckpointReadCompleted, LastCheckpointReadOutcome, LogSegmentLoadFailure,
