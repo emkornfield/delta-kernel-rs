@@ -7,7 +7,8 @@ use crate::action_reconciliation::file_metadata::{
     PARTITION_VALUES_PARSED_FIELD as PARTITION_VALUES_PARSED, STATS_FIELD as STATS,
 };
 use crate::actions::{
-    ADD_FIELD, ADD_NAME, ADD_SCHEMA, Add, REMOVE_NAME, STATS_PARSED, get_all_actions_schema,
+    ADD_FIELD, ADD_NAME, ADD_SCHEMA, Add, NUM_RECORDS, REMOVE_NAME, STATS_PARSED,
+    get_all_actions_schema,
 };
 use crate::checkpoint::CheckpointInfo;
 use crate::checkpoint::collation_stats::source_collation_stats;
@@ -15,6 +16,7 @@ use crate::expressions::{
     ColumnName, Expression as Expr, Predicate, UnaryExpressionOp, col, column_name, expr,
 };
 use crate::log_segment::LogSegment;
+use crate::metrics::{MetadataPlanningReport, ReplayBase};
 use crate::scan::{PartitionValuesOptions, StatsOptions, map_to_struct_options};
 use crate::schema::{
     CheckpointFieldKind, DataType, SchemaRef, SchemaStructPatchBuilder, StructField, StructType,
@@ -38,6 +40,7 @@ const IS_ADD: &str = "is_add";
 pub(crate) struct MetadataPlanner<'a> {
     pub(crate) segment: &'a LogSegment,
     use_compactions: bool,
+    prefer_reading_json_over_structured_stats: bool,
     pub(crate) actions: ActionSet,
     pub(crate) checkpoint_info: Option<Arc<CheckpointInfo>>,
     pub(crate) stats: StatsOptions,
@@ -47,6 +50,7 @@ pub(crate) struct MetadataPlanner<'a> {
     pub(crate) parsed_partition_schema: Option<SchemaRef>,
     pub(crate) read_collations: bool,
     pub(crate) stats_filter: Option<Predicate>,
+    report: MetadataPlanningReport,
 }
 
 /// The statistics representation present in a metadata plan.
@@ -64,6 +68,7 @@ impl<'a> MetadataPlanner<'a> {
         Self {
             segment,
             use_compactions,
+            prefer_reading_json_over_structured_stats: false,
             actions,
             checkpoint_info: None,
             stats: StatsOptions::none(),
@@ -73,6 +78,18 @@ impl<'a> MetadataPlanner<'a> {
             parsed_partition_schema: None,
             read_collations: false,
             stats_filter: None,
+            report: MetadataPlanningReport::default(),
+        }
+    }
+
+    /// Returns metadata planning metrics, including partial state on error.
+    pub(crate) fn report(&self) -> MetadataPlanningReport {
+        MetadataPlanningReport {
+            stats: self.stats.clone(),
+            partition_values: self.partitions.clone(),
+            read_collations: self.read_collations,
+            has_filter: self.stats_filter.is_some(),
+            ..self.report.clone()
         }
     }
 
@@ -86,6 +103,12 @@ impl<'a> MetadataPlanner<'a> {
 
     pub(crate) fn with_stats(mut self, stats: StatsOptions) -> Self {
         self.stats = stats;
+        self
+    }
+
+    /// Prefers the source JSON column over structured stats, including rows where JSON is NULL.
+    pub(crate) fn with_prefer_reading_json_over_structured_stats(mut self) -> Self {
+        self.prefer_reading_json_over_structured_stats = true;
         self
     }
 
@@ -121,10 +144,17 @@ impl<'a> MetadataPlanner<'a> {
         self
     }
 
+    // TODO(#4107): Consume the configured planner in replay instead of mutating source builders.
     /// Reconstructs requested actions with the configured stats and partition representations.
     /// Uses the caller's resolved schemas and options; sources supply `version`.
     /// Checkpoint file actions require a resolved shape. Winning domain deletions are retained.
-    pub(crate) fn replay(&self) -> KernelResult<PlanBuilder> {
+    pub(crate) fn replay(&mut self) -> KernelResult<PlanBuilder> {
+        self.report.replay_base = Some(if self.segment.checkpoint_version.is_some() {
+            ReplayBase::Checkpoint
+        } else {
+            ReplayBase::Empty
+        });
+        self.report.base_version = self.segment.checkpoint_version;
         let commits = self.commit_actions(self.segment.checkpoint_version)?;
         let checkpoint = self.checkpoint_actions()?;
         self.replay_actions(commits, checkpoint)
@@ -132,7 +162,13 @@ impl<'a> MetadataPlanner<'a> {
 
     /// Builds normalized live adds from a CRC with the supplied version and action key.
     /// Requires [`ActionSet::live_adds`].
-    pub(crate) fn crc_adds(&self, version: Version, files: Vec<Add>) -> KernelResult<PlanBuilder> {
+    pub(crate) fn crc_adds(
+        &mut self,
+        version: Version,
+        files: Vec<Add>,
+    ) -> KernelResult<PlanBuilder> {
+        self.report.replay_base = Some(ReplayBase::Crc);
+        self.report.base_version = Some(version);
         self.build_metadata_plan(ActionSource::Crc, None, |schema| {
             sources::crc_arm(files, version, self.actions, schema)
         })
@@ -156,16 +192,33 @@ impl<'a> MetadataPlanner<'a> {
     /// FROM checkpoint_actions
     /// WHERE add.path IS NOT NULL OR remove.path IS NOT NULL
     ///
-    /// When the checkpoint lacks native parsed metadata, `FROM_JSON(add.stats, physical_stats)`
-    /// and `MAP_TO_STRUCT(add.partitionValues, physical_partitions)` replace the corresponding
-    /// fields above. Parsed fields are omitted when unrequested or their schema is absent.
+    /// When JSON stats are preferred or native parsed stats are absent, stats are parsed with
+    /// `FROM_JSON(add.stats, physical_stats)`. Missing native partition values are parsed with
+    /// `MAP_TO_STRUCT(add.partitionValues, physical_partitions)`. Parsed fields are omitted when
+    /// unrequested or their schema is absent.
     /// JSON stats are retained or synthesized only when requested.
     /// Without tombstones, remove fields are omitted from the read, filter, and key.
-    pub(crate) fn checkpoint_actions(&self) -> KernelResult<PlanBuilder> {
+    pub(crate) fn checkpoint_actions(&mut self) -> KernelResult<PlanBuilder> {
+        self.report.replay_base = Some(if self.segment.checkpoint_version.is_some() {
+            ReplayBase::Checkpoint
+        } else {
+            ReplayBase::Empty
+        });
+        self.report.base_version = self.segment.checkpoint_version;
         let checkpoint_info = self.checkpoint_info.as_deref();
-        self.build_metadata_plan(ActionSource::Checkpoint, checkpoint_info, |schema| {
-            sources::checkpoint_actions(self.segment, checkpoint_info, self.actions, schema)
-        })
+        let mut report = std::mem::take(&mut self.report);
+        let result =
+            self.build_metadata_plan(ActionSource::Checkpoint, checkpoint_info, |schema| {
+                sources::checkpoint_actions(
+                    self.segment,
+                    checkpoint_info,
+                    self.actions,
+                    schema,
+                    &mut report,
+                )
+            });
+        self.report = report;
+        result
     }
 
     /// Builds commit actions and identity keys needed to reconstruct the requested state.
@@ -190,12 +243,21 @@ impl<'a> MetadataPlanner<'a> {
     /// JSON stats are retained or synthesized only when requested.
     /// Unrequested tombstones retain their rows and keys for replay without the remove payload.
     pub(crate) fn commit_actions(
-        &self,
+        &mut self,
         base_version: Option<Version>,
     ) -> KernelResult<PlanBuilder> {
-        self.build_metadata_plan(ActionSource::Commit, None, |schema| {
-            sources::commit_arm(self.segment, base_version, schema, self.use_compactions)
-        })
+        let mut report = std::mem::take(&mut self.report);
+        let result = self.build_metadata_plan(ActionSource::Commit, None, |schema| {
+            sources::commit_arm(
+                self.segment,
+                base_version,
+                schema,
+                self.use_compactions,
+                &mut report,
+            )
+        });
+        self.report = report;
+        result
     }
 
     /// Reads and filters selected actions, attaches their identity key, then prepares metadata.
@@ -274,11 +336,17 @@ impl<'a> MetadataPlanner<'a> {
 
         // Decide what kind of stats to read from the file by transforming `ADD_SCHEMA` based on the
         // `file_schema` and table-derived stats schema.
-        let prefer_json_stats = self.stats.synthesize_json && file_add_schema.contains(STATS);
+        let has_json_stats = get_type_of(STATS) == Some(&DataType::STRING);
+        let needs_only_json_stats = self.stats.synthesize_json
+            && self.output_stats_schema.is_none()
+            && self.stats_filter.is_none();
+        let read_json_stats = has_json_stats
+            && (self.prefer_reading_json_over_structured_stats || needs_only_json_stats);
         let (patch, stats_kind) = match (self.stats_schema.as_ref(), get_type_of(STATS_PARSED)) {
             // Parsed statistics are requested and present in the file
             (Some(required_stats), Some(DataType::Struct(file_parsed_stats)))
-                if !prefer_json_stats
+                if !read_json_stats
+                    && file_parsed_stats.contains(NUM_RECORDS)
                     && LogSegment::structs_have_compatible_types(
                         file_parsed_stats,
                         required_stats,
@@ -296,8 +364,12 @@ impl<'a> MetadataPlanner<'a> {
                     },
                 )?;
                 let stats_parsed_field = StructField::nullable(STATS_PARSED, stats_schema);
-                let patch = patch.drop(STATS).insert_after(STATS, stats_parsed_field);
-                (patch, StatsKind::Struct)
+                let patch = patch.insert_after(STATS, stats_parsed_field);
+                if self.stats.synthesize_json && has_json_stats {
+                    (patch, StatsKind::Both)
+                } else {
+                    (patch.drop(STATS), StatsKind::Struct)
+                }
             }
             // Json stats are used either by the dataskipping filter or are requested by the user
             _ if self.stats.synthesize_json || self.stats_schema.is_some() => {

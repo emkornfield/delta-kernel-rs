@@ -24,6 +24,7 @@ use crate::engine::CancellableEngine;
 use crate::engine::sync::SyncEngine;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::log_segment::ResolvedCheckpointAction;
+use crate::metrics::SnapshotLoadMetricContext;
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;
 use crate::path::ParsedLogPath;
@@ -513,7 +514,11 @@ impl BuiltCrcTest {
         let log_segment =
             LogSegment::for_snapshot_impl(storage.as_ref(), log_root, vec![], None, None).unwrap();
         Ok(log_segment
-            .pick_latest_base_crc(engine, in_memory_base)?
+            .pick_latest_base_crc(
+                engine,
+                in_memory_base,
+                &crate::metrics::SnapshotLoadMetricContext::for_test(),
+            )?
             .map(|c| c.version))
     }
 
@@ -522,6 +527,7 @@ impl BuiltCrcTest {
         try_read_crc_file(
             &self.engine,
             &ParsedLogPath::create_parsed_crc(&self.url, version),
+            &crate::metrics::SnapshotLoadMetricContext::for_test(),
         )
     }
 
@@ -608,7 +614,9 @@ impl BuiltCrcTest {
         let log_root = self.url.join("_delta_log/").unwrap();
         let log_segment =
             LogSegment::for_snapshot_impl(storage.as_ref(), log_root, vec![], None, None).unwrap();
-        let crc = log_segment.read_latest_crc(&self.engine).unwrap();
+        let crc = log_segment
+            .read_latest_crc(&self.engine, &SnapshotLoadMetricContext::for_test())
+            .unwrap();
         log_segment
             .read_protocol_metadata_opt(&self.engine, crc.as_ref())
             .unwrap()

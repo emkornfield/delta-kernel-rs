@@ -4,42 +4,73 @@
 //! leaf schema, and portable hint.
 
 use std::borrow::Cow;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
+use std::time::Instant;
 
-use crate::actions::visitors::SidecarVisitor;
 use crate::actions::{
     CHECKPOINT_METADATA_FIELD, CHECKPOINT_METADATA_NAME, CHECKPOINT_NUM_ADD_FILES_TAG,
     CheckpointMetadata, SIDECAR_FIELD, SIDECAR_FILE_SCHEMA_TAG, SIDECAR_NAME, Sidecar,
     has_file_action_sidecar_column,
 };
 use crate::checkpoint::{CHECKPOINT_ACTIONS_SCHEMA_V2, CheckpointInfo, SelectedCheckpointType};
-use crate::engine_data::{GetData, RowVisitor, TypedGetData as _};
-use crate::expressions::{ColumnName, Predicate, col};
+use crate::expressions::{Predicate, col};
 use crate::last_checkpoint_hint::{HintAction, LastCheckpointHint, LastCheckpointV2};
 use crate::log_segment::LogSegment;
+use crate::metrics::{CheckpointMetrics, CheckpointSource};
 use crate::path::{LogPathFileType, ParsedLogPath};
 use crate::plans::ir::nodes::FileType;
-use crate::plans::{Operation, PlanBuilder, PlanExecutor};
-use crate::schema::{
-    ColumnNamesAndTypes, DataType, SchemaRef, StructType, ToSchema as _, schema_ref,
-};
+use crate::plans::{PlanBuilder, PlanExecutor, PlanExecutorExt as _};
+use crate::schema::{SchemaRef, StructType, schema_ref};
 use crate::{FileMeta, KernelError, KernelResult};
 
+/// Checkpoint discovery result and metrics, including work performed before an error.
+pub(crate) struct CheckpointResolveResult {
+    pub(crate) result: KernelResult<Arc<CheckpointInfo>>,
+    pub(crate) metrics: CheckpointMetrics,
+}
+
 impl CheckpointInfo {
-    /// Resolves the selected checkpoint's complete layout, leaf schema, and portable hint.
+    /// Resolves the selected checkpoint and retains work performed before an error.
     #[tracing::instrument(
         name = "checkpoint_info.resolve",
         skip_all,
-        fields(enable_call_frame),
-        err
+        fields(enable_call_frame, metrics = tracing::field::Empty)
     )]
     pub(crate) fn resolve(
         exec: &dyn PlanExecutor,
         segment: &LogSegment,
-    ) -> KernelResult<Option<Self>> {
-        let Some(root) = segment.listed.checkpoint_parts.first() else {
-            return Ok(None);
+    ) -> Option<CheckpointResolveResult> {
+        let root = segment.listed.checkpoint_parts.first()?;
+        let start = Instant::now();
+        let mut metrics = CheckpointMetrics {
+            version: root.version,
+            ..Default::default()
         };
+        let result = Self::resolve_inner(exec, segment, root, &mut metrics);
+        metrics.source = if metrics.root_footer_calls != 0
+            || metrics.sidecar_footer_calls != 0
+            || metrics.metadata_query_calls != 0
+        {
+            Some(CheckpointSource::Resolved)
+        } else if segment.checkpoint_hint().is_some() {
+            Some(CheckpointSource::LastCheckpoint)
+        } else {
+            None
+        };
+        metrics.duration_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        tracing::Span::current().record("metrics", tracing::field::debug(&metrics));
+        if let Err(error) = &result {
+            tracing::error!(error = %error);
+        }
+        Some(CheckpointResolveResult { result, metrics })
+    }
+
+    fn resolve_inner(
+        exec: &dyn PlanExecutor,
+        segment: &LogSegment,
+        root: &ParsedLogPath,
+        metrics: &mut CheckpointMetrics,
+    ) -> KernelResult<Arc<Self>> {
         let file_type = if root.is_json() {
             FileType::Json
         } else {
@@ -63,6 +94,7 @@ impl CheckpointInfo {
             Some(sidecars) => (Cow::Borrowed(sidecars.as_slice()), hint_metadata),
             None => {
                 if file_type == FileType::Parquet && root_schema.is_none() {
+                    metrics.root_footer_calls += 1;
                     root_schema = Some(read_parquet_footer_schema(exec, root.location.clone())?);
                 }
                 // A standalone checkpoint keeps its file actions inline, and its `sidecar` rows
@@ -80,6 +112,7 @@ impl CheckpointInfo {
                         &root.location,
                         file_type,
                         reads_sidecars,
+                        metrics,
                     )?;
                     (Cow::Owned(sidecars), metadata.map(Cow::Owned))
                 } else {
@@ -109,14 +142,20 @@ impl CheckpointInfo {
             });
             match tagged {
                 Some(schema) => Arc::new(schema),
-                None => read_parquet_footer_schema(exec, first.clone())?,
+                None => {
+                    metrics.sidecar_footer_calls += 1;
+                    read_parquet_footer_schema(exec, first.clone())?
+                }
             }
         } else if file_type == FileType::Json {
             CHECKPOINT_ACTIONS_SCHEMA_V2.clone()
         } else {
             let schema = match root_schema {
                 Some(ref schema) => schema.clone(),
-                None => read_parquet_footer_schema(exec, root.location.clone())?,
+                None => {
+                    metrics.root_footer_calls += 1;
+                    read_parquet_footer_schema(exec, root.location.clone())?
+                }
             };
             root_schema = Some(schema.clone());
             schema
@@ -139,7 +178,7 @@ impl CheckpointInfo {
             root_schema.as_ref(),
             size_in_bytes,
         )?);
-        Ok(Some(Self {
+        Ok(Arc::new(Self {
             checkpoint_type,
             leaf_checkpoint_schema,
             sidecars: files,
@@ -234,12 +273,13 @@ fn collect_checkpoint_metadata(
     file: &FileMeta,
     file_type: FileType,
     reads_sidecars: bool,
+    metrics: &mut CheckpointMetrics,
 ) -> KernelResult<(Vec<Sidecar>, Option<CheckpointMetadata>)> {
-    let has_metadata = col!(CHECKPOINT_METADATA_NAME, "version").is_not_null();
+    let has_metadata = col!(CHECKPOINT_METADATA_NAME).is_not_null();
     let (schema, predicate) = if reads_sidecars {
         (
             schema_ref! { (&SIDECAR_FIELD), (&CHECKPOINT_METADATA_FIELD) },
-            Predicate::or(col!(SIDECAR_NAME, "path").is_not_null(), has_metadata),
+            Predicate::or(col!(SIDECAR_NAME).is_not_null(), has_metadata),
         )
     } else {
         (schema_ref! { (&CHECKPOINT_METADATA_FIELD) }, has_metadata)
@@ -250,49 +290,33 @@ fn collect_checkpoint_metadata(
     }?
     .filter(predicate)?
     .build()?;
-    let data = exec.execute_op(Operation::QueryPlan(plan))?.into_data()?;
-    let mut sidecars = SidecarVisitor::default();
-    let mut metadata = CheckpointMetadataVisitor::default();
-    for batch in data {
-        let batch = batch?;
-        if reads_sidecars {
-            sidecars.visit_rows_of(batch.as_ref())?;
+    metrics.metadata_query_calls += 1;
+    if reads_sidecars {
+        #[derive(delta_kernel_derive::TryFromStructRows)]
+        struct CheckpointRows {
+            sidecar: Vec<Sidecar>,
+            checkpoint_metadata: Option<CheckpointMetadata>,
         }
-        metadata.visit_rows_of(batch.as_ref())?;
+        let rows: CheckpointRows = exec
+            .execute_plan_into(plan)
+            .map_err(invalid_checkpoint_on_conversion)?;
+        Ok((rows.sidecar, rows.checkpoint_metadata))
+    } else {
+        #[derive(delta_kernel_derive::TryFromStructRows)]
+        struct MetadataRows {
+            checkpoint_metadata: Option<CheckpointMetadata>,
+        }
+        let rows: MetadataRows = exec
+            .execute_plan_into(plan)
+            .map_err(invalid_checkpoint_on_conversion)?;
+        Ok((Vec::new(), rows.checkpoint_metadata))
     }
-    Ok((sidecars.sidecars, metadata.0))
 }
 
-#[derive(Default)]
-struct CheckpointMetadataVisitor(Option<CheckpointMetadata>);
-
-impl RowVisitor for CheckpointMetadataVisitor {
-    fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
-        static COLUMNS: LazyLock<ColumnNamesAndTypes> =
-            LazyLock::new(|| CheckpointMetadata::to_schema().leaves(CHECKPOINT_METADATA_NAME));
-        COLUMNS.as_ref()
-    }
-
-    fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
-        let [version, tags] = getters else {
-            return Err(KernelError::internal_error(
-                "Expected checkpoint metadata getters",
-            ));
-        };
-        for row in 0..row_count {
-            if let Some(version) = version.get_opt(row, "checkpointMetadata.version")? {
-                if self.0.is_some() {
-                    return Err(KernelError::invalid_checkpoint(
-                        "Duplicate checkpointMetadata action",
-                    ));
-                }
-                self.0 = Some(CheckpointMetadata {
-                    version,
-                    tags: tags.get_opt(row, "checkpointMetadata.tags")?,
-                });
-            }
-        }
-        Ok(())
+fn invalid_checkpoint_on_conversion(error: KernelError) -> KernelError {
+    match error.without_backtrace() {
+        KernelError::ScalarConversion(_) => KernelError::invalid_checkpoint(error.to_string()),
+        _ => error,
     }
 }
 
@@ -315,7 +339,7 @@ mod tests {
     use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
     use crate::engine::sync::SyncEngine;
     use crate::engine::sync::plan::SyncPlanExecutor;
-    use crate::engine::{DelegatingEngine, PanicEngine, RelaxedCounter};
+    use crate::engine::{CountingEngine, DelegatingEngine, RelaxedCounter};
     use crate::expressions::Predicate;
     use crate::last_checkpoint_hint::{HintAction, LastCheckpointHint, LastCheckpointV2};
     use crate::log_segment_files::LogSegmentFiles;
@@ -325,8 +349,8 @@ mod tests {
     use crate::object_store::memory::InMemory;
     use crate::path::LogPathFileType;
     use crate::plans::ir::nodes::Operator;
-    use crate::plans::{IoOperation, PlanResult};
-    use crate::schema::{schema, schema_ref};
+    use crate::plans::{IoOperation, Operation, PlanResult};
+    use crate::schema::{DataType, SchemaStructPatchBuilder, StructField, schema, schema_ref};
     #[cfg(feature = "adaptive-metadata-in-dev")]
     use crate::unit_test_utils::adaptive_metadata_fixtures::{
         minimal_checkpoint_action, setup_table_on, write_manifest_commit,
@@ -345,6 +369,7 @@ mod tests {
         footer_reads: RelaxedCounter,
         batches_read: Arc<RelaxedCounter>,
         rows_in_batch: Option<usize>,
+        allow_null_required_fields: bool,
         fail_query_once: AtomicBool,
         panic_once: AtomicBool,
         footer_pause: Option<(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>)>,
@@ -358,6 +383,7 @@ mod tests {
                 footer_reads: RelaxedCounter::default(),
                 batches_read: Arc::new(RelaxedCounter::default()),
                 rows_in_batch: Some(1),
+                allow_null_required_fields: false,
                 fail_query_once: AtomicBool::new(false),
                 panic_once: AtomicBool::new(false),
                 footer_pause: None,
@@ -371,8 +397,8 @@ mod tests {
     }
 
     impl PlanExecutor for CountingExecutor {
-        fn execute_op(&self, op: Operation) -> KernelResult<PlanResult> {
-            match &op {
+        fn execute_op(&self, mut op: Operation) -> KernelResult<PlanResult> {
+            match &mut op {
                 Operation::QueryPlan(plan) => {
                     let predicate = plan.nodes.iter().find_map(|node| match &node.op {
                         Operator::Filter(filter) => Some(filter.predicate.as_ref()),
@@ -381,10 +407,31 @@ mod tests {
                     assert_eq!(
                         predicate,
                         Some(&Predicate::or(
-                            col!(SIDECAR_NAME, "path").is_not_null(),
-                            col!(CHECKPOINT_METADATA_NAME, "version").is_not_null(),
+                            col!(SIDECAR_NAME).is_not_null(),
+                            col!(CHECKPOINT_METADATA_NAME).is_not_null(),
                         ))
                     );
+                    if self.allow_null_required_fields {
+                        for node in &mut plan.nodes {
+                            if let Operator::ScanJson(scan) = &mut node.op {
+                                // Model readers that leave required-value validation to kernel.
+                                scan.schema = Arc::new(
+                                    SchemaStructPatchBuilder::new()
+                                        .replace_at(
+                                            [SIDECAR_NAME],
+                                            "path",
+                                            StructField::nullable("path", DataType::STRING),
+                                        )
+                                        .replace_at(
+                                            [CHECKPOINT_METADATA_NAME],
+                                            "version",
+                                            StructField::nullable("version", DataType::LONG),
+                                        )
+                                        .build(&scan.schema)?,
+                                );
+                            }
+                        }
+                    }
                     self.query_scans.inc();
                 }
                 Operation::IoOperation(IoOperation::ParquetFooter { .. }) => {
@@ -528,15 +575,29 @@ mod tests {
         let exec = CountingExecutor::new();
 
         // When: the shared resolver discovers the complete checkpoint.
-        let resolved = CheckpointInfo::resolve(&exec, &segment).unwrap();
+        let resolved = CheckpointInfo::resolve(&exec, &segment);
+        assert_eq!(resolved.is_some(), expected_checkpoint.is_some());
+        if let Some(resolved) = &resolved {
+            let metrics = &resolved.metrics;
+            assert_eq!(Some(metrics.version), segment.checkpoint_version);
+            assert_eq!(
+                (
+                    metrics.metadata_query_calls,
+                    metrics.root_footer_calls + metrics.sidecar_footer_calls
+                ),
+                exec.io_counts()
+            );
+        }
+
+        let resolved = resolved.map(|resolved| resolved.result.unwrap());
 
         // Then: absence stays explicit; selected checkpoints always include their leaf schema.
         assert_eq!(
-            resolved.as_ref().map(CheckpointInfo::kind),
+            resolved.as_deref().map(CheckpointInfo::kind),
             expected_checkpoint
         );
         assert_eq!(
-            resolved.as_ref().map(CheckpointInfo::checkpoint_type),
+            resolved.as_deref().map(CheckpointInfo::checkpoint_type),
             expected_type
         );
         if let Some(checkpoint_info) = resolved {
@@ -600,8 +661,9 @@ mod tests {
         // Then: it follows the V1 spec, and the type is cached for later lookups.
         let info = result.unwrap().unwrap();
         assert_eq!(info.checkpoint_type(), SelectedCheckpointType::V1);
+        let no_io = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
         assert_eq!(
-            snapshot.reader().get_checkpoint_type(&PanicEngine).unwrap(),
+            snapshot.reader().get_checkpoint_type(&no_io).unwrap(),
             Some(SelectedCheckpointType::V1)
         );
     }
@@ -655,6 +717,7 @@ mod tests {
         let checkpoint_info =
             CheckpointInfo::resolve(&SyncPlanExecutor::default(), snapshot.log_segment())
                 .unwrap()
+                .result
                 .unwrap();
 
         // Then: incompatible parsed statistics are unavailable.
@@ -682,6 +745,7 @@ mod tests {
         let checkpoint_info =
             CheckpointInfo::resolve(&SyncPlanExecutor::default(), snapshot.log_segment())
                 .unwrap()
+                .result
                 .unwrap();
 
         // Then: missing columns are allowed, but incompatible column types are rejected.
@@ -717,7 +781,13 @@ mod tests {
         let exec = CountingExecutor::new();
 
         // When: checkpoint metadata is resolved from the hint.
-        let checkpoint_info = CheckpointInfo::resolve(&exec, &segment).unwrap().unwrap();
+        let resolved = CheckpointInfo::resolve(&exec, &segment).unwrap();
+        let metrics = resolved.metrics;
+        let checkpoint_info = resolved.result.unwrap();
+        assert_eq!(metrics.source, Some(CheckpointSource::Resolved));
+        assert_eq!(metrics.root_footer_calls, 0);
+        assert_eq!(metrics.sidecar_footer_calls, 1);
+        assert_eq!(metrics.metadata_query_calls, 0);
 
         // Then: only the missing sidecar schema requires I/O.
         assert_eq!(checkpoint_info.kind(), CheckpointKind::Manifest);
@@ -809,11 +879,20 @@ mod tests {
     }
 
     #[rstest]
-    #[case::json("v2-checkpoints-json-without-sidecars", 0)]
-    #[case::parquet("v2-checkpoints-parquet-without-sidecars", 1)]
+    #[case::json(
+        "v2-checkpoints-json-without-sidecars",
+        0,
+        CheckpointSource::LastCheckpoint
+    )]
+    #[case::parquet(
+        "v2-checkpoints-parquet-without-sidecars",
+        1,
+        CheckpointSource::Resolved
+    )]
     fn empty_sidecars_hint_classifies_leaf_without_drain(
         #[case] table: &str,
         #[case] footer_reads: u64,
+        #[case] source: CheckpointSource,
         #[values(false, true)] include_metadata: bool,
     ) {
         // Given: a UUID-named checkpoint whose `_last_checkpoint` lists no sidecars.
@@ -839,7 +918,14 @@ mod tests {
         let exec = CountingExecutor::new();
 
         // When: full metadata is resolved.
-        let checkpoint_info = CheckpointInfo::resolve(&exec, &segment).unwrap().unwrap();
+        let resolved = CheckpointInfo::resolve(&exec, &segment).unwrap();
+        let checkpoint_info = resolved.result.unwrap();
+        let metrics = resolved.metrics;
+        assert_eq!(metrics.version, root.version);
+        assert_eq!(metrics.source, Some(source));
+        assert_eq!(metrics.root_footer_calls, footer_reads);
+        assert_eq!(metrics.sidecar_footer_calls, 0);
+        assert_eq!(metrics.metadata_query_calls, 0);
 
         // Then: the checkpoint is a leaf without draining its root. A Parquet root's footer is
         // read for the leaf schema because the hint carries no checkpoint schema.
@@ -969,10 +1055,12 @@ mod tests {
     }
 
     #[rstest]
-    #[case::parquet("parquet")]
-    #[case::json("json")]
+    #[case::parquet("parquet", CheckpointSource::LastCheckpoint, (0, 0, 0))]
+    #[case::json("json", CheckpointSource::LastCheckpoint, (0, 0, 0))]
     fn manifest_hint_sidecar_file_schema_skips_footer_read(
         #[case] extension: &str,
+        #[case] source: CheckpointSource,
+        #[case] counters: (u64, u64, u64),
         #[values(false, true)] compatible: bool,
     ) {
         // Given: a complete manifest hint with a compatible or incompatible sidecar schema.
@@ -981,7 +1069,19 @@ mod tests {
         let exec = CountingExecutor::new();
 
         // When: metadata is resolved using that hint.
-        let checkpoint_info = CheckpointInfo::resolve(&exec, &segment).unwrap().unwrap();
+        let resolved = CheckpointInfo::resolve(&exec, &segment).unwrap();
+        let checkpoint_info = resolved.result.unwrap();
+        let metrics = resolved.metrics;
+        assert_eq!(Some(metrics.version), segment.checkpoint_version);
+        assert_eq!(metrics.source, Some(source));
+        assert_eq!(
+            (
+                metrics.root_footer_calls,
+                metrics.sidecar_footer_calls,
+                metrics.metadata_query_calls
+            ),
+            counters
+        );
 
         // Then: stats compatibility follows the hinted schema without any I/O.
         assert_eq!(checkpoint_info.kind(), CheckpointKind::Manifest);
@@ -1063,6 +1163,7 @@ mod tests {
         // When: selected-checkpoint metadata is derived.
         let resolved = CheckpointInfo::resolve(&CountingExecutor::new(), &segment)
             .unwrap()
+            .result
             .unwrap();
         let derived = resolved.last_checkpoint();
 
@@ -1149,6 +1250,14 @@ mod tests {
         // When: a getter initializes metadata, followed by another reader.
         let info = resolve_checkpoint_info(&snapshot, &counted);
         let cached = resolve_checkpoint_info(&snapshot, &counted);
+        let resolved = snapshot.checkpoint_info_with_metrics(&counted).unwrap();
+        let metrics = resolved.metrics;
+        assert_eq!(metrics.source, Some(CheckpointSource::SnapshotCache));
+        assert_eq!(metrics.root_footer_calls, 0);
+        assert_eq!(metrics.sidecar_footer_calls, 0);
+        assert_eq!(metrics.metadata_query_calls, 0);
+        assert!(Arc::ptr_eq(&resolved.result.unwrap(), &cached));
+        assert!(Arc::ptr_eq(metrics.info.as_ref().unwrap(), &cached));
 
         // Then: readers share one complete result, whose allocations count toward snapshot size.
         assert!(Arc::ptr_eq(&info, &cached));
@@ -1221,6 +1330,18 @@ mod tests {
         };
         assert!(snapshot.known_checkpoint_type().is_none());
         assert!(read(&snapshot, &missing).is_err());
+        let resolved = snapshot.checkpoint_info_with_metrics(&missing).unwrap();
+        assert!(resolved.result.is_err());
+        let metrics = resolved.metrics;
+        assert_eq!(
+            Some(metrics.version),
+            snapshot.log_segment().checkpoint_version
+        );
+        assert!(metrics.info.is_none());
+        assert!(metrics.source.is_none());
+        assert_eq!(metrics.root_footer_calls, 0);
+        assert_eq!(metrics.sidecar_footer_calls, 0);
+        assert_eq!(metrics.metadata_query_calls, 0);
         assert!(snapshot.cached_checkpoint_info().is_none());
 
         // When: a working executor retries the same getter.
@@ -1332,13 +1453,23 @@ mod tests {
     }
 
     #[rstest]
-    #[case::duplicate(true, "Duplicate checkpointMetadata action")]
-    #[case::version_mismatch(false, "Checkpoint metadata version mismatch")]
+    #[case::duplicate("duplicate", "at most one row")]
+    #[case::version_mismatch("version_mismatch", "Checkpoint metadata version mismatch")]
+    #[case::multiple_actions("multiple_actions", "exactly one non-null variant")]
+    #[case::null_metadata_version(
+        "null_metadata_version",
+        "Value for non-nullable field \"version\" cannot be null"
+    )]
+    #[case::null_sidecar_path(
+        "null_sidecar_path",
+        "Value for non-nullable field \"path\" cannot be null"
+    )]
     fn invalid_checkpoint_metadata_is_rejected(
-        #[case] duplicate: bool,
+        #[case] scenario: &str,
         #[case] expected_error: &str,
+        #[values(None, Some(1))] rows_in_batch: Option<usize>,
     ) {
-        // Given: an unhinted root with duplicate metadata or a mismatched metadata version.
+        // GIVEN: an unhinted root with invalid actions and a reader allowing null required fields.
         let (table_root, _tempdir) = copy_test_table("v2-checkpoints-json-with-sidecars").unwrap();
         let snapshot = Snapshot::builder_for(table_root)
             .build(&SyncEngine::new())
@@ -1352,19 +1483,50 @@ mod tests {
             .iter_mut()
             .find_map(|action| action.get_mut(CHECKPOINT_METADATA_NAME))
             .unwrap();
-        if duplicate {
-            let duplicate = serde_json::json!({"checkpointMetadata": metadata.clone()});
-            lines.push(duplicate);
-        } else {
-            metadata["version"] = serde_json::json!(root.version + 1);
+        match scenario {
+            "duplicate" => {
+                let duplicate = serde_json::json!({"checkpointMetadata": metadata.clone()});
+                lines.push(duplicate);
+            }
+            "version_mismatch" => metadata["version"] = serde_json::json!(root.version + 1),
+            "null_metadata_version" => metadata["version"] = serde_json::Value::Null,
+            "null_sidecar_path" => {
+                let sidecar = lines
+                    .iter_mut()
+                    .find_map(|action| action.get_mut(SIDECAR_NAME))
+                    .unwrap();
+                sidecar["path"] = serde_json::Value::Null;
+            }
+            "multiple_actions" => {
+                let metadata = metadata.clone();
+                let sidecar = lines
+                    .iter_mut()
+                    .find(|action| action.get(SIDECAR_NAME).is_some())
+                    .unwrap();
+                sidecar[CHECKPOINT_METADATA_NAME] = metadata;
+            }
+            _ => unreachable!(),
         }
         write_checkpoint_actions(&path, &lines);
-        let exec = CountingExecutor::new();
+        let exec = CountingExecutor {
+            rows_in_batch,
+            allow_null_required_fields: true,
+            ..CountingExecutor::new()
+        };
 
-        // When: discovery reads the malformed metadata.
-        let error = CheckpointInfo::resolve(&exec, &segment).unwrap_err();
+        // WHEN: discovery reads the malformed checkpoint actions.
+        let resolved = CheckpointInfo::resolve(&exec, &segment).unwrap();
 
-        // Then: resolution reports the specific metadata error.
+        // THEN: resolution rejects the actions before reading sidecar footers and retains metrics.
+        let metrics = resolved.metrics;
+        let error = resolved.result.unwrap_err();
+        assert_eq!(metrics.version, root.version);
+        assert!(metrics.info.is_none());
+        assert_eq!(metrics.source, Some(CheckpointSource::Resolved));
+        assert_eq!(metrics.root_footer_calls, 0);
+        assert_eq!(metrics.sidecar_footer_calls, 0);
+        assert_eq!(metrics.metadata_query_calls, 1);
+
         assert!(error.to_string().contains(expected_error), "{error}");
         assert_eq!(exec.query_scans.get(), 1);
     }
@@ -1439,6 +1601,7 @@ mod tests {
                 .is_some()
         );
         assert!(matches!(snapshot.cached_checkpoint_info(), Some(None)));
+        assert!(snapshot.checkpoint_info_with_metrics(&engine).is_none());
 
         // Then: the getters share the cached absence without requiring an executor.
         assert_eq!(
@@ -1664,7 +1827,18 @@ mod tests {
                 .declarative_metadata_scan_plan(&engine)
                 .unwrap_err()
         } else {
-            snapshot.reader().get_checkpoint_info(&engine).unwrap_err()
+            let resolved = snapshot.checkpoint_info_with_metrics(&engine).unwrap();
+            let metrics = resolved.metrics;
+            assert_eq!(
+                Some(metrics.version),
+                snapshot.log_segment().checkpoint_version
+            );
+            assert!(metrics.info.is_none());
+            assert_eq!(metrics.source, Some(CheckpointSource::Resolved));
+            assert_eq!(metrics.root_footer_calls, 0);
+            assert_eq!(metrics.sidecar_footer_calls, 0);
+            assert_eq!(metrics.metadata_query_calls, 1);
+            resolved.result.unwrap_err()
         };
 
         // Then: the partial result is discarded, so the getter can retry the complete read.
@@ -1712,23 +1886,5 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         std::fs::write(path, content).unwrap();
-    }
-    #[rstest]
-    fn checkpoint_metadata_rejects_wrong_getter_count(#[values(0, 1, 3)] count: usize) {
-        // Given: a metadata batch with the wrong number of getters.
-        let getters = vec![&() as &dyn GetData<'_>; count];
-        let mut visitor = CheckpointMetadataVisitor::default();
-
-        // When: the visitor attempts to consume it.
-        let error = visitor.visit(1, &getters).unwrap_err();
-
-        // Then: validation fails before retaining metadata.
-        assert!(
-            error
-                .to_string()
-                .contains("Expected checkpoint metadata getters"),
-            "{error}"
-        );
-        assert!(visitor.0.is_none());
     }
 }

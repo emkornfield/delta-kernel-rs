@@ -5,8 +5,8 @@
 //!
 //! By default, [`CommitRangeBuilder::build`] validates that the range's commits are present and
 //! contiguous. With the `internal-api` feature, a path-based builder may disable that build-time
-//! validation; `CommitRange::commit_files` then detects version gaps lazily, and
-//! [`CommitRange::commits`] returns [`KernelError::CommitRange`].
+//! validation to allow empty or reversed ranges; `CommitRange::commit_files` then detects proven
+//! version gaps lazily, and [`CommitRange::commits`] returns [`KernelError::CommitRange`].
 //!
 //! Two construction paths, differing only in how `_delta_log/` is listed at build time:
 //! - [`CommitRange::builder_for`]: lists `_delta_log/` for the requested range.
@@ -19,6 +19,23 @@
 //! range's `start_version` (in ascending order) or `end_version` (in descending order). When
 //! the snapshot is `None`, validation is purely commit-driven. See [`CommitRange::commits`]
 //! for protocol-validation details.
+//!
+//! # Commit summaries
+//!
+//! With the experimental `declarative-cdf-in-dev` feature, `CommitRange::commit_summaries`
+//! describes each commit of the range without exposing its actions: its version and timestamp,
+//! the table's schema and partition columns, the schema changes it made, whether it changed data,
+//! how many files it added and removed, and the operation and metrics its writer recorded. Prefer
+//! it to [`CommitRange::commits`] when a connector needs these facts for many commits and its
+//! engine provides a `PlanExecutor`: the executor can read the commit files in parallel, where
+//! the iterator reads them one at a time.
+//!
+//! Kernel builds a declarative plan over the commit files, has the engine's plan executor run
+//! it, validates every commit in ascending version order, and returns the summaries in the
+//! range's [`CommitOrdering`]. Kernel checks what the Delta protocol defines, namely that it can
+//! read each commit's protocol and metadata and which timestamp a commit has. Connector policy
+//! stays with the connector: whether a schema change is compatible with a read, and which change
+//! data feed processing a range of commits needs.
 //!
 //! # Example
 //! ```no_run
@@ -51,6 +68,10 @@
 
 mod actions;
 mod builder;
+#[cfg(feature = "declarative-cdf-in-dev")]
+mod schema_changes;
+#[cfg(feature = "declarative-cdf-in-dev")]
+mod summary;
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -58,6 +79,10 @@ use std::sync::Arc;
 pub use actions::{CommitAction, DeltaAction};
 pub use builder::{CommitOrdering, CommitRangeBuilder};
 use delta_kernel_derive::internal_api;
+#[cfg(feature = "declarative-cdf-in-dev")]
+pub use schema_changes::SchemaChange;
+#[cfg(feature = "declarative-cdf-in-dev")]
+pub use summary::{CommitSummary, TableState};
 use url::Url;
 
 use crate::actions::{
@@ -68,6 +93,7 @@ use crate::actions::{
 use crate::path::ParsedLogPath;
 use crate::schema::{ArrayType, MapType, SchemaRef, StructField, StructType};
 use crate::snapshot::SnapshotRef;
+use crate::table_configuration::TableConfiguration;
 use crate::table_features::Operation;
 use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::utils::require;
@@ -77,7 +103,7 @@ use crate::{Engine, Error, KernelError, KernelResult, KernelResultIterator, Resu
 /// materialized commit-file pointers in `commit_files`.
 ///
 /// The commit files are contiguous when the range was built with commit range validation
-/// enabled. Otherwise, they may contain gaps.
+/// enabled. Otherwise, the range may be empty or contain gaps, and its bounds may be reversed.
 ///
 /// The pointer order matches the [`CommitOrdering`] requested at build time (ascending by
 /// default; reversed if [`CommitOrdering::DescendingOrder`]). Reading the underlying actions is
@@ -89,6 +115,7 @@ pub struct CommitRange {
     start_version: Version,
     end_version: Version,
     commit_ordering: CommitOrdering,
+    first_version_after_end: Option<Version>,
     supports_commit_actions: bool,
     supports_commit_files: bool,
     fail_on_data_loss: bool,
@@ -119,6 +146,15 @@ impl CommitRange {
         self.end_version
     }
 
+    /// Whether the range contains no available commit files within its requested bounds.
+    ///
+    /// An empty relaxed range can still report a missing start version during `commit_files`
+    /// iteration if a later observed commit proves the gap.
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.commit_files.is_empty()
+    }
+
     /// The table root URL this range was built from.
     pub fn table_root(&self) -> &Url {
         &self.table_root
@@ -126,11 +162,11 @@ impl CommitRange {
 
     /// Iterator over the range's commit files in ascending version order.
     ///
-    /// Version gaps are detected lazily as the iterator advances. When the range was built with
-    /// `fail_on_data_loss` enabled, a missing start version yields
-    /// [`KernelError::StartVersionNotFound`], and any later gap up to the end version, including
-    /// one after the last listed file, yields [`KernelError::MissingVersion`]. The iterator ends
-    /// after its first error. Otherwise, available files are yielded across gaps.
+    /// With `fail_on_data_loss` enabled, a missing start version yields
+    /// [`KernelError::StartVersionNotFound`] and a later gap yields
+    /// [`KernelError::MissingVersion`]. Either is reported only when a later observed commit
+    /// proves it, and the iterator ends after that error. Otherwise, available files are
+    /// yielded across gaps.
     ///
     /// Returns [`KernelError::CommitRange`] if the range was not built with
     /// [`CommitOrdering::AscendingOrder`].
@@ -148,7 +184,7 @@ impl CommitRange {
         Ok(CommitFileIterator {
             files: self.commit_files.clone().into_iter(),
             start_version: self.start_version,
-            end_version: self.end_version,
+            first_version_after_end: self.first_version_after_end,
             expected_version: Some(self.start_version),
             fail_on_data_loss: self.fail_on_data_loss,
             done: false,
@@ -184,12 +220,7 @@ impl CommitRange {
         start_snapshot: Option<SnapshotRef>,
         actions: &[DeltaAction],
     ) -> Result<impl Iterator<Item = Result<CommitAction>> + Send + use<>> {
-        require!(
-            self.supports_commit_actions,
-            Error::Kernel(KernelError::CommitRange(
-                "Commit action iteration is not supported for this range".to_string()
-            ))
-        );
+        self.require_commit_actions_supported("Commit action iteration")?;
         if actions.is_empty() {
             return Err(Error::Kernel(KernelError::CommitRange(
                 "at least one DeltaAction must be requested".to_string(),
@@ -198,25 +229,18 @@ impl CommitRange {
 
         let (latest_protocol, latest_metadata) = match &start_snapshot {
             Some(snapshot) => {
-                if snapshot.table_root() != &self.table_root {
-                    return Err(Error::Kernel(KernelError::CommitRange(format!(
-                        "snapshot table root ({}) does not match commit range table root ({})",
-                        snapshot.table_root(),
-                        self.table_root,
-                    ))));
-                }
                 let (anchor_version, anchor_name) = match self.commit_ordering {
                     CommitOrdering::AscendingOrder => (self.start_version, "start_version"),
                     CommitOrdering::DescendingOrder => (self.end_version, "end_version"),
                 };
-                if snapshot.version() != anchor_version {
-                    return Err(Error::Kernel(KernelError::CommitRange(format!(
-                        "snapshot version {} does not match {anchor_name} ({anchor_version})",
-                        snapshot.version(),
-                    ))));
-                }
                 let table_config = snapshot.table_configuration();
-                table_config.ensure_operation_supported(Operation::Scan)?;
+                self.ensure_table_at(
+                    table_config,
+                    snapshot.version(),
+                    "snapshot",
+                    anchor_version,
+                    anchor_name,
+                )?;
                 (
                     Some(table_config.protocol().clone()),
                     Some(table_config.metadata().clone()),
@@ -237,6 +261,42 @@ impl CommitRange {
             latest_metadata,
         })
     }
+
+    /// Checks that the commits of this range can be read, which `operation` needs. `operation`
+    /// starts the error message.
+    fn require_commit_actions_supported(&self, operation: &str) -> KernelResult<()> {
+        require!(
+            self.supports_commit_actions,
+            KernelError::CommitRange(format!("{operation} is not supported for this range"))
+        );
+        Ok(())
+    }
+
+    /// Checks that `table_config` is the configuration of this range's table at `version`, that
+    /// `version` is `anchor_version`, and that kernel can scan the table. In errors, `state_name`
+    /// names where the configuration comes from and `anchor_name` names the anchor.
+    fn ensure_table_at(
+        &self,
+        table_config: &TableConfiguration,
+        version: Version,
+        state_name: &str,
+        anchor_version: Version,
+        anchor_name: &str,
+    ) -> Result<()> {
+        if table_config.table_root() != &self.table_root {
+            return Err(Error::Kernel(KernelError::CommitRange(format!(
+                "{state_name} table root ({}) does not match commit range table root ({})",
+                table_config.table_root(),
+                self.table_root,
+            ))));
+        }
+        if version != anchor_version {
+            return Err(Error::Kernel(KernelError::CommitRange(format!(
+                "{state_name} version {version} does not match {anchor_name} ({anchor_version})",
+            ))));
+        }
+        table_config.ensure_operation_supported(Operation::Scan)
+    }
 }
 
 /// Iterator yielded by [`CommitRange::commit_files`]. Tracks the next expected version to detect
@@ -245,7 +305,10 @@ impl CommitRange {
 struct CommitFileIterator {
     files: std::vec::IntoIter<ParsedLogPath>,
     start_version: Version,
-    end_version: Version,
+    /// First commit version after the end, recorded only when the range stops short of its end.
+    /// It is potential gap evidence: it proves a gap only if it differs from the expected version,
+    /// so for a reversed range whose start exists it equals the start and proves nothing.
+    first_version_after_end: Option<Version>,
     /// `None` once a file at `Version::MAX` was yielded, so no later version can be expected.
     expected_version: Option<Version>,
     fail_on_data_loss: bool,
@@ -261,32 +324,34 @@ impl Iterator for CommitFileIterator {
         }
         let Some(file) = self.files.next() else {
             self.done = true;
-            return match self.expected_version {
-                Some(expected) if self.fail_on_data_loss && expected <= self.end_version => {
-                    Some(Err(KernelError::MissingVersion(expected)))
-                }
-                _ => None,
-            };
+            let later_version = self.first_version_after_end.take()?;
+            return self.gap_error(later_version).map(Err);
         };
-        if self.fail_on_data_loss && self.expected_version != Some(file.version) {
+        if let Some(err) = self.gap_error(file.version) {
             self.done = true;
-            let err = match self.expected_version {
-                Some(expected) if expected == self.start_version => {
-                    KernelError::StartVersionNotFound {
-                        requested: self.start_version,
-                        earliest: file.version,
-                    }
-                }
-                Some(expected) => KernelError::MissingVersion(expected),
-                None => KernelError::internal_error(format!(
-                    "Commit file version {} follows the maximum version",
-                    file.version
-                )),
-            };
             return Some(Err(err));
         }
         self.expected_version = file.version.checked_add(1);
         Some(Ok(file))
+    }
+}
+
+#[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+impl CommitFileIterator {
+    /// Returns the data-loss error for observing `observed` instead of the expected version, if
+    /// `fail_on_data_loss` is enabled and they differ.
+    fn gap_error(&self, observed: Version) -> Option<KernelError> {
+        let expected = self.expected_version?;
+        (self.fail_on_data_loss && expected != observed).then(|| {
+            if expected == self.start_version {
+                KernelError::StartVersionNotFound {
+                    requested: self.start_version,
+                    earliest: observed,
+                }
+            } else {
+                KernelError::MissingVersion(expected)
+            }
+        })
     }
 }
 
@@ -323,10 +388,7 @@ impl CommitActionsIterator {
             self.latest_protocol.clone(),
             self.latest_metadata.clone(),
         )
-        .map_err(|e| match e {
-            Error::Kernel(e) => Error::Kernel(with_version_context(version, e)),
-            Error::Delta(error) => Error::Delta(error.with_context(format!("commit v={version}"))),
-        })?;
+        .map_err(|error| add_version_context(version, error))?;
 
         match self.commit_ordering {
             CommitOrdering::AscendingOrder => {
@@ -342,9 +404,22 @@ impl CommitActionsIterator {
     }
 }
 
-/// Adds commit-version context while preserving protocol error kinds and typed cancellation.
+/// Adds commit-version context to `error`, whichever kind it is.
+fn add_version_context(version: Version, error: Error) -> Error {
+    match error {
+        Error::Kernel(error) => Error::Kernel(with_version_context(version, error)),
+        Error::Delta(error) => Error::Delta(error.with_context(format!("commit v={version}"))),
+    }
+}
+
+/// Adds commit-version context while preserving protocol and schema error kinds, typed
+/// cancellation, and a captured backtrace.
 fn with_version_context(version: Version, err: KernelError) -> KernelError {
     match err {
+        KernelError::Backtraced { source, backtrace } => KernelError::Backtraced {
+            source: Box::new(with_version_context(version, *source)),
+            backtrace,
+        },
         KernelError::Cancelled => KernelError::Cancelled,
         KernelError::Unsupported(msg) => {
             KernelError::Unsupported(format!("commit v={version}: {msg}"))
@@ -352,6 +427,7 @@ fn with_version_context(version: Version, err: KernelError) -> KernelError {
         KernelError::InvalidProtocol(msg) => {
             KernelError::InvalidProtocol(format!("commit v={version}: {msg}"))
         }
+        KernelError::Schema(msg) => KernelError::Schema(format!("commit v={version}: {msg}")),
         other => KernelError::generic(format!("commit v={version}: {other}")),
     }
 }
@@ -440,9 +516,11 @@ mod tests {
     use crate::engine::sync::SyncEngine;
     use crate::engine_data::RowVisitor;
     use crate::object_store::memory::InMemory;
+    #[cfg(feature = "declarative-cdf-in-dev")]
+    use crate::schema::{ColumnMetadataKey, DataType, MetadataValue};
     use crate::unit_test_utils::TestCancellationToken;
     use crate::utils::FoldWithOption as _;
-    use crate::{DeltaError, DeltaErrorCondition, Error, Snapshot};
+    use crate::{DeltaError, DeltaErrorCondition, Error, LogPath, Snapshot};
 
     /// Open a `CommitRange` over `table-with-dv-small` with a matching anchor snapshot.
     /// `start_version` drives both the range's start version and the snapshot's version.
@@ -857,7 +935,9 @@ mod tests {
     /// Build an in-memory engine pre-loaded with `commits` (each `(version, body)` pair becomes
     /// a commit JSON file) and return `(engine, table_root)`. Tests that need a forged commit
     /// log use this instead of touching the filesystem.
-    async fn engine_with_commits(commits: &[(u64, &str)]) -> (Arc<dyn Engine>, &'static str) {
+    pub(super) async fn engine_with_commits(
+        commits: &[(u64, &str)],
+    ) -> (Arc<dyn Engine>, &'static str) {
         let store = Arc::new(InMemory::new());
         let table_root = "memory:///";
         let engine: Arc<dyn Engine> = Arc::new(SyncEngine::new_with_store(store.clone()));
@@ -886,9 +966,10 @@ mod tests {
         Ok(())
     }
 
-    const VALID_PROTOCOL_LINE: &str = r#"{"protocol":{"minReaderVersion":1,"minWriterVersion":1}}"#;
-    const UNSUPPORTED_PROTOCOL_LINE: &str = r#"{"protocol":{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":["futureFeature"],"writerFeatures":["futureFeature"]}}"#;
-    const VALID_METADATA_LINE: &str = r#"{"metaData":{"id":"00000000-0000-0000-0000-000000000000","format":{"provider":"parquet","options":{}},"schemaString":"{\"type\":\"struct\",\"fields\":[]}","partitionColumns":[],"configuration":{},"createdTime":1000}}"#;
+    pub(super) const VALID_PROTOCOL_LINE: &str =
+        r#"{"protocol":{"minReaderVersion":1,"minWriterVersion":1}}"#;
+    pub(super) const UNSUPPORTED_PROTOCOL_LINE: &str = r#"{"protocol":{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":["futureFeature"],"writerFeatures":["futureFeature"]}}"#;
+    pub(super) const VALID_METADATA_LINE: &str = r#"{"metaData":{"id":"00000000-0000-0000-0000-000000000000","format":{"provider":"parquet","options":{}},"schemaString":"{\"type\":\"struct\",\"fields\":[]}","partitionColumns":[],"configuration":{},"createdTime":1000}}"#;
     /// Like [`VALID_METADATA_LINE`] but with a non-empty `configuration` (`foo=bar`), used to
     /// forge a metadata-only change in a later commit.
     const METADATA_CONFIG_CHANGE_LINE: &str = r#"{"metaData":{"id":"00000000-0000-0000-0000-000000000000","format":{"provider":"parquet","options":{}},"schemaString":"{\"type\":\"struct\",\"fields\":[]}","partitionColumns":[],"configuration":{"foo":"bar"},"createdTime":2000}}"#;
@@ -1223,9 +1304,10 @@ mod tests {
         }
     }
 
-    const ICT_PROTOCOL_LINE: &str = r#"{"protocol":{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":[],"writerFeatures":["inCommitTimestamp"]}}"#;
-    const ICT_METADATA_ENABLED: &str = r#"{"metaData":{"id":"00000000-0000-0000-0000-000000000000","format":{"provider":"parquet","options":{}},"schemaString":"{\"type\":\"struct\",\"fields\":[]}","partitionColumns":[],"configuration":{"delta.enableInCommitTimestamps":"true"},"createdTime":1000}}"#;
-    const COMMIT_INFO_NO_ICT: &str = r#"{"commitInfo":{"timestamp":0,"operation":"WRITE"}}"#;
+    pub(super) const ICT_PROTOCOL_LINE: &str = r#"{"protocol":{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":[],"writerFeatures":["inCommitTimestamp"]}}"#;
+    pub(super) const ICT_METADATA_ENABLED: &str = r#"{"metaData":{"id":"00000000-0000-0000-0000-000000000000","format":{"provider":"parquet","options":{}},"schemaString":"{\"type\":\"struct\",\"fields\":[]}","partitionColumns":[],"configuration":{"delta.enableInCommitTimestamps":"true"},"createdTime":1000}}"#;
+    pub(super) const COMMIT_INFO_NO_ICT: &str =
+        r#"{"commitInfo":{"timestamp":0,"operation":"WRITE"}}"#;
 
     fn ict_metadata_enabled_at(enablement_version: Version, enablement_ts: i64) -> String {
         format!(
@@ -1233,10 +1315,48 @@ mod tests {
         )
     }
 
-    fn commit_info_with_ict(ts: i64) -> String {
+    pub(super) fn commit_info_with_ict(ts: i64) -> String {
         format!(
             r#"{{"commitInfo":{{"inCommitTimestamp":{ts},"timestamp":0,"operation":"WRITE"}}}}"#
         )
+    }
+
+    /// Gives `field` the column mapping ID `id` and the physical name `physical_name`.
+    #[cfg(feature = "declarative-cdf-in-dev")]
+    fn mapped_as(field: StructField, id: i64, physical_name: &str) -> StructField {
+        field.with_metadata([
+            (
+                ColumnMetadataKey::ColumnMappingId.as_ref(),
+                MetadataValue::Number(id),
+            ),
+            (
+                ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
+                MetadataValue::String(physical_name.to_string()),
+            ),
+        ])
+    }
+
+    /// Gives `field` the column mapping ID `id` and a physical name derived from it.
+    #[cfg(feature = "declarative-cdf-in-dev")]
+    pub(super) fn mapped(field: StructField, id: i64) -> StructField {
+        mapped_as(field, id, &format!("col-{id}"))
+    }
+
+    /// A nullable INTEGER field with the column mapping ID `id` that the table's data files
+    /// store as `physical_name`.
+    #[cfg(feature = "declarative-cdf-in-dev")]
+    pub(super) fn stored_as(name: &str, id: i64, physical_name: &str) -> StructField {
+        mapped_as(
+            StructField::nullable(name, DataType::INTEGER),
+            id,
+            physical_name,
+        )
+    }
+
+    /// A nullable INTEGER field with the column mapping ID `id`.
+    #[cfg(feature = "declarative-cdf-in-dev")]
+    pub(super) fn mapped_int(name: &str, id: i64) -> StructField {
+        mapped(StructField::nullable(name, DataType::INTEGER), id)
     }
 
     #[derive(Clone, Copy)]
@@ -1434,82 +1554,174 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::fail_on_data_loss_errors_at_internal_gap(
-        &[0, 1, 3, 4],
-        None,
-        true,
-        &[0, 1],
-        Some(KernelError::MissingVersion(2)),
-    )]
-    #[case::no_fail_on_data_loss_skips_internal_gap(
-        &[0, 1, 3, 4],
-        None,
-        false,
-        &[0, 1, 3, 4],
-        None,
-    )]
-    #[case::fail_on_data_loss_yields_contiguous_commits(
-        &[0, 1, 2, 3],
-        None,
-        true,
-        &[0, 1, 2, 3],
-        None,
-    )]
-    #[case::fail_on_data_loss_errors_before_earliest_commit(
-        &[2, 3],
-        None,
-        true,
-        &[],
-        Some(KernelError::StartVersionNotFound { requested: 0, earliest: 2 }),
-    )]
-    #[case::no_fail_on_data_loss_starts_at_earliest_commit(
-        &[2, 3],
-        None,
-        false,
-        &[2, 3],
-        None,
-    )]
-    #[case::fail_on_data_loss_errors_at_missing_suffix(
-        &[0, 1],
-        Some(3),
-        true,
-        &[0, 1],
-        Some(KernelError::MissingVersion(2)),
-    )]
-    #[case::no_fail_on_data_loss_ignores_missing_suffix(&[0, 1], Some(3), false, &[0, 1], None)]
-    #[case::fail_on_data_loss_errors_when_final_version_is_missing(
-        &[0, 1],
-        Some(2),
-        true,
-        &[0, 1],
-        Some(KernelError::MissingVersion(2)),
-    )]
+    #[case::unratified_successor(7, None)]
+    #[case::ratified_successor(8, Some(7))]
     #[tokio::test]
-    async fn test_relaxed_commit_files_reports_gaps_per_fail_on_data_loss(
+    async fn test_relaxed_probe_respects_max_catalog_version(
+        #[case] max_catalog_version: Version,
+        #[case] missing_version: Option<Version>,
+        #[values(false, true)] from_catalog: bool,
+        #[values(false, true)] fail_on_data_loss: bool,
+    ) {
+        let (engine, table_root) = engine_with_commits(&[
+            (5, VALID_PROTOCOL_LINE),
+            (6, VALID_PROTOCOL_LINE),
+            (8, VALID_PROTOCOL_LINE),
+        ])
+        .await;
+        let mut builder = CommitRange::builder_for(table_root, 5)
+            .with_end_version(7)
+            .with_max_catalog_version(max_catalog_version)
+            .with_commit_range_validation(false)
+            .with_fail_on_data_loss(fail_on_data_loss);
+        if from_catalog {
+            let tail = LogPath::staged_commit(
+                Url::parse(table_root).unwrap(),
+                "00000000000000000008.00000000-0000-4000-8000-000000000008.json",
+                0,
+                1,
+            )
+            .unwrap();
+            builder = builder.with_log_tail(vec![tail], max_catalog_version);
+        }
+        let range = builder.build(engine.as_ref()).unwrap();
+        let mut files = range.commit_files().unwrap();
+        assert_eq!(files.next().unwrap().unwrap().version, 5);
+        assert_eq!(files.next().unwrap().unwrap().version, 6);
+        match missing_version.filter(|_| fail_on_data_loss) {
+            Some(expected) => {
+                let error = files.next().unwrap().unwrap_err();
+                assert!(
+                    matches!(error.without_backtrace(), KernelError::MissingVersion(actual) if *actual == expected),
+                    "{error:?}"
+                );
+            }
+            None => assert!(files.next().is_none()),
+        }
+        assert!(files.next().is_none());
+    }
+
+    #[rstest::rstest]
+    #[case::start_present(&[7, 8], None)]
+    #[case::start_missing(&[8], Some(8))]
+    #[case::no_later_commit(&[], None)]
+    #[tokio::test]
+    async fn test_relaxed_reversed_range_with_partial_catalog_tail(
         #[case] versions: &[Version],
-        #[case] end_version: Option<Version>,
-        #[case] fail_on_data_loss: bool,
-        #[case] expected_versions: &[Version],
-        #[case] expected_err: Option<KernelError>,
+        #[case] expected_earliest: Option<Version>,
+        #[values(false, true)] fail_on_data_loss: bool,
     ) {
         let commits: Vec<_> = versions.iter().map(|v| (*v, VALID_PROTOCOL_LINE)).collect();
         let (engine, table_root) = engine_with_commits(&commits).await;
-        let range = CommitRange::builder_for(table_root, 0)
+        let tail = LogPath::staged_commit(
+            Url::parse(table_root).unwrap(),
+            "00000000000000000005.00000000-0000-4000-8000-000000000005.json",
+            0,
+            1,
+        )
+        .unwrap();
+        let range = CommitRange::builder_for(table_root, 7)
+            .with_end_version(5)
+            .with_log_tail(vec![tail], 10)
+            .with_commit_range_validation(false)
+            .with_fail_on_data_loss(fail_on_data_loss)
+            .build(engine.as_ref())
+            .unwrap();
+        assert!(range.is_empty());
+        let mut files = range.commit_files().unwrap();
+        match expected_earliest.filter(|_| fail_on_data_loss) {
+            Some(expected) => {
+                let error = files.next().unwrap().unwrap_err();
+                assert!(matches!(
+                    error.without_backtrace(),
+                    KernelError::StartVersionNotFound { requested: 7, earliest }
+                        if *earliest == expected
+                ));
+            }
+            None => assert!(files.next().is_none()),
+        }
+        assert!(files.next().is_none());
+    }
+
+    #[rstest::rstest]
+    #[case::contiguous(&[5, 6, 7], 5, Some(7), &[5, 6, 7], &[5, 6, 7], None)]
+    #[case::missing_start(
+        &[6, 7], 5, Some(7), &[6, 7], &[],
+        Some(KernelError::StartVersionNotFound { requested: 5, earliest: 6 }),
+    )]
+    #[case::missing_interior(
+        &[5, 7], 5, Some(7), &[5, 7], &[5], Some(KernelError::MissingVersion(6)),
+    )]
+    #[case::proven_missing_tail(
+        &[5, 6, 8], 5, Some(7), &[5, 6], &[5, 6], Some(KernelError::MissingVersion(7)),
+    )]
+    #[case::unproven_missing_tail(&[5, 6], 5, Some(7), &[5, 6], &[5, 6], None)]
+    #[case::only_beyond_end(
+        &[8], 5, Some(7), &[], &[],
+        Some(KernelError::StartVersionNotFound { requested: 5, earliest: 8 }),
+    )]
+    #[case::empty_table_bounded(&[], 5, Some(7), &[], &[], None)]
+    #[case::empty_table_unbounded(&[], 5, None, &[], &[], None)]
+    #[case::maximum_bounded(&[Version::MAX], Version::MAX, Some(Version::MAX), &[Version::MAX], &[Version::MAX], None)]
+    #[case::empty_bounded(&[4], 5, Some(7), &[], &[], None)]
+    #[case::empty_unbounded(&[4], 5, None, &[], &[], None)]
+    #[case::reversed_start_present(&[7, 9], 7, Some(5), &[], &[], None)]
+    #[case::reversed_start_only(&[7], 7, Some(5), &[], &[], None)]
+    #[case::reversed_empty(&[6], 7, Some(5), &[], &[], None)]
+    #[case::reversed_start_missing(
+        &[8], 7, Some(5), &[], &[],
+        Some(KernelError::StartVersionNotFound { requested: 7, earliest: 8 }),
+    )]
+    #[case::gap_beyond_complete_range(&[5, 6, 7, 9], 5, Some(7), &[5, 6, 7], &[5, 6, 7], None)]
+    #[case::unbounded_interior(
+        &[5, 6, 8, 9], 5, None, &[5, 6, 8, 9], &[5, 6], Some(KernelError::MissingVersion(7)),
+    )]
+    #[case::unbounded_missing_start(
+        &[7, 8], 5, None, &[7, 8], &[],
+        Some(KernelError::StartVersionNotFound { requested: 5, earliest: 7 }),
+    )]
+    #[case::maximum_version(&[Version::MAX], Version::MAX, None, &[Version::MAX], &[Version::MAX], None)]
+    #[tokio::test]
+    async fn test_relaxed_commit_files_reports_gaps_per_fail_on_data_loss(
+        #[case] versions: &[Version],
+        #[case] start_version: Version,
+        #[case] end_version: Option<Version>,
+        #[case] in_range_versions: &[Version],
+        #[case] yielded_before_error: &[Version],
+        #[case] expected_err: Option<KernelError>,
+        #[values(true, false)] fail_on_data_loss: bool,
+    ) {
+        let commits: Vec<_> = versions.iter().map(|v| (*v, VALID_PROTOCOL_LINE)).collect();
+        let (engine, table_root) = engine_with_commits(&commits).await;
+        let range = CommitRange::builder_for(table_root, start_version)
             .with_commit_range_validation(false)
             .with_fail_on_data_loss(fail_on_data_loss)
             .fold_with(end_version, CommitRangeBuilder::with_end_version)
             .build(engine.as_ref())
             .unwrap();
-        if let Some(end_version) = end_version {
-            assert_eq!(range.end_version(), end_version);
-        }
+        assert_eq!(range.start_version(), start_version);
+        assert_eq!(range.is_empty(), in_range_versions.is_empty());
+        assert_eq!(
+            range.end_version(),
+            end_version
+                .unwrap_or_else(|| in_range_versions.last().copied().unwrap_or(start_version))
+        );
+        let (expected_versions, expected_err) = if fail_on_data_loss {
+            (yielded_before_error, expected_err)
+        } else {
+            (in_range_versions, None)
+        };
 
         let mut iter = range.commit_files().unwrap();
         let mut yielded = Vec::new();
         let mut first_err = None;
         for file in iter.by_ref() {
             match file {
-                Ok(file) => yielded.push(file.version),
+                Ok(file) => {
+                    assert!(file.version >= start_version);
+                    assert!(end_version.is_none_or(|end| file.version <= end));
+                    yielded.push(file.version);
+                }
                 Err(err) => {
                     first_err = Some(err);
                     break;
@@ -1517,6 +1729,7 @@ mod tests {
             }
         }
         // The iterator is exhausted or fused after its first error.
+        assert!(iter.next().is_none());
         assert!(iter.next().is_none());
 
         assert_eq!(yielded, expected_versions);
@@ -1543,5 +1756,21 @@ mod tests {
             ),
             _ => panic!("expected error {expected_err:?}, got {first_err:?}"),
         }
+    }
+
+    #[test]
+    fn version_context_keeps_the_kind_and_the_backtrace_of_a_backtraced_schema_error() {
+        let error = KernelError::Backtraced {
+            source: Box::new(KernelError::schema("shares its physical name")),
+            backtrace: Box::new(std::backtrace::Backtrace::force_capture()),
+        };
+
+        let error = with_version_context(3, error);
+
+        assert!(matches!(error, KernelError::Backtraced { .. }));
+        assert!(matches!(
+            error.without_backtrace(),
+            KernelError::Schema(message) if message == "commit v=3: shares its physical name"
+        ));
     }
 }

@@ -88,7 +88,9 @@ pub(super) fn gap_file_actions(
         .map_or(window_start, |file| file.version);
     // TODO: log compaction files spanning the content root version must not feed this window.
     // Compaction is disabled (#2337).
-    let window = snapshot.log_segment().segment_after_version(commits_after);
+    let window = snapshot
+        .log_segment()
+        .segment_after_version(commits_after)?;
     // TODO: fail when reconciliation drops a backReference: a re-add without one after a remove
     // with one, or a remove without one after an add with one. Checking it needs backReference
     // columns and per-key state in the visitor.
@@ -161,7 +163,7 @@ pub(super) fn compute_standalone_non_file_state(
     listed_predecessor(snapshot, engine)?;
     let base_version = non_negative_version(base.version(), "Checkpoint version")?;
 
-    let window = snapshot.log_segment().segment_after_version(base_version);
+    let window = snapshot.log_segment().segment_after_version(base_version)?;
     // TODO: the window is read here for transactions and domain metadata and again for file
     // actions. A single pass would avoid the extra commit JSON reads.
     let window_transactions =

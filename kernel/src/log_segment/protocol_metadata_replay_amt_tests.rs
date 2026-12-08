@@ -23,15 +23,21 @@ use crate::committer::FileSystemCommitter;
 use crate::crc::{Crc, FileStats, FileStatsState};
 #[cfg(feature = "declarative-plans")]
 use crate::engine::DelegatingEngine;
+#[cfg(feature = "declarative-plans")]
+use crate::engine::plans::PlanBasedEngine;
 use crate::engine::sync::SyncEngine;
 #[cfg(feature = "declarative-plans")]
+use crate::engine::sync::plan::SyncPlanExecutor;
+#[cfg(feature = "declarative-plans")]
 use crate::expressions::Scalar;
+#[cfg(feature = "declarative-plans")]
+use crate::metrics::SnapshotLoadMetricContext;
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;
 #[cfg(feature = "declarative-plans")]
 use crate::plans::ir::nodes::Operator;
 #[cfg(feature = "declarative-plans")]
-use crate::plans::{Operation, PlanExecutor, PlanResult};
+use crate::plans::{Operation, PlanExecutor, PlanExecutorCapabilities, PlanResult};
 use crate::schema::SchemaRef;
 use crate::table_features::TableFeature;
 use crate::transaction::UpdateTableOperation;
@@ -39,11 +45,13 @@ use crate::unit_test_utils::adaptive_metadata_fixtures::{
     checkpoint_line, commit_info_line, last_manifest_commit_info, non_plan_engine, pointer,
     protocol_and_metadata_lines, standalone_checkpoint_rows, txn_line,
 };
+#[cfg(feature = "declarative-plans")]
+use crate::unit_test_utils::plans::IOOnlyPlanExecutor;
 use crate::unit_test_utils::{
     adaptive_metadata_table_configuration, parse_json_batch, string_array_to_engine_data,
     test_schema_flat_with_column_mapping,
 };
-use crate::{Engine, FileMeta, KernelError, KernelResult, Snapshot};
+use crate::{Engine, Error, FileMeta, KernelError, KernelResult, Snapshot};
 
 fn one_column_schema() -> SchemaRef {
     test_schema_flat_with_column_mapping()
@@ -87,6 +95,37 @@ fn checkpoint_action_at_path(
         domain_metadata_sidecars: vec![],
     };
     checkpoint_line(&checkpoint)
+}
+
+/// A manifest checkpoint must cover every version before the first remaining commit.
+#[rstest]
+#[case::covers_through_first_commit(2500, true)]
+#[case::covers_through_previous_commit(2499, true)]
+#[case::leaves_a_missing_commit(2498, false)]
+#[tokio::test]
+async fn manifest_checkpoint_must_cover_the_missing_prefix(
+    #[case] checkpoint_version: i64,
+    #[case] covers_prefix: bool,
+) {
+    let store = Arc::new(InMemory::new());
+    let root = Url::parse("memory:///").unwrap();
+    let manifest = format!(
+        "{}\n{}",
+        commit_info(Some(pointer(2500, checkpoint_version))),
+        checkpoint_action(checkpoint_version, &[], one_column_schema())
+    );
+    add_commit(root.as_str(), store.as_ref(), 2500, manifest)
+        .await
+        .unwrap();
+    let engine = non_plan_engine(store);
+    let built = Snapshot::builder_for(root).at_version(2500).build(&engine);
+    if covers_prefix {
+        assert_eq!(built.unwrap().version(), 2500);
+    } else {
+        assert!(
+            matches!(built, Err(Error::Kernel(e)) if matches!(e.without_backtrace(), KernelError::MissingVersion(0)))
+        );
+    }
 }
 
 // Builds a top-level `metaData` commit line with the given schema (no protocol).
@@ -285,6 +324,14 @@ async fn assert_replay<E: Engine>(
     expected.check(replay(log, crc, make_engine).await.unwrap());
 }
 
+#[cfg(feature = "declarative-plans")]
+fn io_only_engine(store: Arc<InMemory>) -> PlanBasedEngine {
+    PlanBasedEngine::new(
+        None,
+        Arc::new(IOOnlyPlanExecutor(SyncPlanExecutor::new(Some(store)))),
+    )
+}
+
 // SyncEngine with its plan executor, so replay takes the plan path.
 #[cfg(feature = "declarative-plans")]
 fn plan_engine(store: Arc<InMemory>) -> impl Engine {
@@ -305,6 +352,8 @@ macro_rules! on_both_paths {
 #[tokio::test]
 async fn test_load_resolves_pm_from_manifest_commit_checkpoint_action() {
     on_both_paths!(check_manifest_commit_checkpoint());
+    #[cfg(feature = "declarative-plans")]
+    check_manifest_commit_checkpoint(io_only_engine).await;
 }
 
 // A single commit whose only P&M is a checkpoint action. The build succeeds only if P&M came from
@@ -796,7 +845,9 @@ async fn plan_replay_bounded_by_crc_or_checkpoint_runs_one_plan(
     } else {
         latest_log_segment(&table_root, &engine)
     };
-    let crc = log_segment.read_latest_crc(&engine).unwrap();
+    let crc = log_segment
+        .read_latest_crc(&engine, &SnapshotLoadMetricContext::for_test())
+        .unwrap();
 
     let resolution = log_segment
         .read_protocol_metadata_opt(&engine, crc.as_ref())
@@ -998,7 +1049,29 @@ struct RecordingPlanExecutor {
 }
 
 #[cfg(feature = "declarative-plans")]
+#[rstest]
+#[case::full(Arc::new(SyncPlanExecutor::default()), PlanExecutorCapabilities::Full)]
+#[case::io_only(
+    Arc::new(IOOnlyPlanExecutor(SyncPlanExecutor::default())),
+    PlanExecutorCapabilities::IoOnly
+)]
+fn recording_executor_preserves_capabilities(
+    #[case] inner: Arc<dyn PlanExecutor>,
+    #[case] expected: PlanExecutorCapabilities,
+) {
+    let executor = RecordingPlanExecutor {
+        inner,
+        plans: Arc::default(),
+    };
+    assert_eq!(executor.capabilities(), expected);
+}
+
+#[cfg(feature = "declarative-plans")]
 impl PlanExecutor for RecordingPlanExecutor {
+    fn capabilities(&self) -> PlanExecutorCapabilities {
+        self.inner.capabilities()
+    }
+
     fn execute_op(&self, op: Operation) -> KernelResult<PlanResult> {
         if let Operation::QueryPlan(plan) = &op {
             let versions = plan
@@ -1033,12 +1106,8 @@ async fn standalone_checkpoint_above_pointed_commit_resolves_its_action() {
     )
     .await;
     #[cfg(feature = "declarative-plans")]
-    check_standalone_checkpoint_above_pointed_commit(
-        plan_engine,
-        resolved_pointer(0, 0),
-        None,
-    )
-    .await;
+    check_standalone_checkpoint_above_pointed_commit(plan_engine, resolved_pointer(0, 0), None)
+        .await;
 }
 
 async fn check_standalone_checkpoint_above_pointed_commit<E: Engine>(
@@ -1076,6 +1145,8 @@ async fn check_standalone_checkpoint_above_pointed_commit<E: Engine>(
 #[tokio::test]
 async fn segment_ending_on_checkpoint_ignores_its_checkpoint_action_rows() {
     on_both_paths!(check_segment_ending_on_checkpoint());
+    #[cfg(feature = "declarative-plans")]
+    check_segment_ending_on_checkpoint(io_only_engine).await;
 }
 
 async fn check_segment_ending_on_checkpoint<E: Engine>(
@@ -1124,6 +1195,8 @@ async fn incremental_update_resolves_latest_checkpoint_action(
         &new_commit,
         expected_version
     ));
+    #[cfg(feature = "declarative-plans")]
+    assert_incremental_update_action(&new_commit, expected_version, io_only_engine).await;
 }
 
 async fn assert_incremental_update_action<E: Engine>(
@@ -1286,14 +1359,19 @@ async fn latest_checkpoint_action_follows_commit_info_pointer(
 async fn read_last_checkpoint_action_from_pointer_rejects_commit_outside_segment(
     #[case] pointer_version: i64,
 ) {
+    // Given a segment retaining only version 1.
     let (store, table_root) =
         manifest_commit_table(&[checkpoint_commit(1, &[], one_column_schema())]).await;
 
     let engine = non_plan_engine(store);
-    let log_segment = latest_log_segment(&table_root, &engine).segment_after_version(0);
+    let log_segment = latest_log_segment(&table_root, &engine)
+        .segment_after_version(0)
+        .unwrap();
 
+    // When a checkpoint pointer names a commit outside the segment.
     let pointer = pointer(pointer_version, pointer_version);
     let result = log_segment.read_last_checkpoint_action_from_pointer(&engine, &pointer);
+    // Then the pointer is rejected rather than resolved through another commit.
     assert_result_error_with_message(result, "this log segment does not list that commit");
 }
 
@@ -1780,4 +1858,49 @@ async fn put_crc_with_pointer(store: &InMemory, version: u64, pointer: LastManif
         )
         .await
         .unwrap();
+}
+
+/// A manifest covers the missing prefix, but the checksum writer cannot read its file stats yet.
+#[rstest]
+#[case::adaptive_metadata(checkpoint_commit(2, &[], one_column_schema()), true)]
+#[case::classic(format!("{}\n{}", protocol_commit(1, 2), classic_metadata_commit()), false)]
+#[tokio::test]
+async fn log_starting_above_zero_requires_a_covering_checkpoint(
+    #[case] commit_2: String,
+    #[case] has_manifest_checkpoint: bool,
+) {
+    let store = Arc::new(InMemory::new());
+    let table_root = url::Url::parse("memory:///").unwrap();
+    add_commit(table_root.as_str(), store.as_ref(), 2, commit_2)
+        .await
+        .unwrap();
+    let engine = non_plan_engine(store);
+    let built = Snapshot::builder_for(table_root).build(&engine);
+    if has_manifest_checkpoint {
+        let result = built.unwrap().write_checksum(&engine);
+        assert!(
+            matches!(&result, Err(Error::Kernel(e)) if matches!(e.without_backtrace(), KernelError::ChecksumWriteUnsupported(_)))
+        );
+        assert_result_error_with_message(
+            result,
+            "Compacted logs are not yet supported with AdaptiveMetadataPreview enabled. The log starts at version 2.",
+        );
+    } else {
+        assert!(
+            matches!(built, Err(Error::Kernel(e)) if matches!(e.without_backtrace(), KernelError::MissingVersion(0)))
+        );
+    }
+}
+
+// Builds a top-level `metaData` commit line for a table with no adaptiveMetadata feature.
+fn classic_metadata_commit() -> String {
+    serde_json::json!({ "metaData": {
+        "id": "classic",
+        "format": { "provider": "parquet", "options": {} },
+        "schemaString": r#"{"type":"struct","fields":[{"name":"id","type":"integer","nullable":true,"metadata":{}}]}"#,
+        "partitionColumns": [],
+        "configuration": {},
+        "createdTime": 0,
+    } })
+    .to_string()
 }

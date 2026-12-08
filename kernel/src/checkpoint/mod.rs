@@ -143,9 +143,10 @@ use crate::{
 };
 
 pub(crate) mod collation_stats;
-#[cfg(feature = "declarative-plans")]
 mod info;
 pub(crate) mod metrics;
+#[cfg(feature = "declarative-plans")]
+mod plan;
 mod sidecar;
 #[cfg(all(test, feature = "declarative-plans"))]
 mod spec_tests;
@@ -153,13 +154,12 @@ mod spec_tests;
 mod standalone;
 mod types;
 
-#[cfg(feature = "declarative-plans")]
 pub use info::{CheckpointInfo, CheckpointKind};
 use metrics::{CheckpointMetrics, CheckpointPhase};
 use sidecar::{SidecarSplitter, SingleSidecarDataIterator, create_sidecar_action_batch};
-pub use types::SelectedCheckpointType;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use standalone::{compute_standalone_non_file_state, standalone_checkpoint_data};
+pub use types::SelectedCheckpointType;
 #[cfg(test)]
 pub(crate) mod tests;
 
