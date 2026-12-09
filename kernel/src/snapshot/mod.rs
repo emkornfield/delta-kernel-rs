@@ -50,9 +50,9 @@ use crate::expressions::lit;
 use crate::incremental_scan::IncrementalScanBuilder;
 use crate::log_replay::ActionsBatch;
 #[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::log_segment::LastManifestCommitResolution;
-#[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::log_segment::{CheckpointActionSource, ResolvedCheckpointAction};
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::log_segment::{CheckpointReadOptions, LastManifestCommitResolution};
 use crate::log_segment::{
     DomainMetadataMap, LogSegment, PmResolution, scan_domain_metadata_actions,
 };
@@ -320,11 +320,21 @@ impl Snapshot {
                 || log_segment.has_complete_original_commits(),
             KernelError::unsupported("compaction-only hints for adaptive metadata tables").into()
         );
-        Ok(SnapshotCrc::try_new(
+        let validated = SnapshotCrc::try_new(
             crc,
             table_configuration.version(),
             log_segment.checkpoint_version,
-        )?)
+        )?;
+        // CRC replay cannot see file changes that a commit records only in the adaptive metadata
+        // tree, so a load-only table never keeps a CRC.
+        if table_configuration.ensure_no_load_only_features().is_err() {
+            return Ok(SnapshotCrc::try_new(
+                None,
+                table_configuration.version(),
+                log_segment.checkpoint_version,
+            )?);
+        }
+        Ok(validated)
     }
 
     /// `captured_checkpoint_action` is the latest checkpoint action when the build already has it
@@ -535,7 +545,7 @@ impl Snapshot {
                 self.table_root(),
                 schema.clone(),
                 schema,
-                None,
+                CheckpointReadOptions::default(),
                 None,
             )?;
             return Ok(result.actions);
@@ -1473,7 +1483,8 @@ impl Snapshot {
 
     /// Returns file-level statistics, or `None` if this snapshot has no CRC at its version (none
     /// resolved, or the resolved CRC is stale), or its CRC does not have `Complete` file stats.
-    /// Performs no I/O.
+    /// Also returns `None` for adaptive metadata and Iceberg-native V4 tables, whose CRC can miss
+    /// file changes. Performs no I/O.
     pub fn get_file_stats_if_present(&self) -> Option<FileStats> {
         self.crc_at_version()
             .and_then(|crc| crc.file_stats().cloned())
@@ -1754,6 +1765,7 @@ impl Snapshot {
         start_version: Version,
         end_version: Version,
     ) -> KernelResult<LogCompactionWriter> {
+        self.table_configuration().ensure_no_load_only_features()?;
         LogCompactionWriter::try_new(self, start_version, end_version)
     }
 
@@ -2299,6 +2311,7 @@ impl Snapshot {
         committer: &dyn Committer,
     ) -> Result<SnapshotRef> {
         // TODO(#3929): Emit metrics for commits submitted, metadata lookups, duration, and outcome.
+        self.table_configuration().ensure_no_load_only_features()?;
         let unpublished_catalog_commits = self.log_segment().get_unpublished_catalog_commits()?;
 
         let max_published_version = if unpublished_catalog_commits.is_empty() {
