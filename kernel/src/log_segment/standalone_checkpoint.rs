@@ -8,7 +8,7 @@ use crate::actions::{
 };
 use crate::path::{LogPathFileType, ParsedLogPath};
 use crate::utils::require;
-use crate::{Engine, FileMeta, KernelError, KernelResult, RowVisitor, Version, version_as_i64};
+use crate::{Engine, FileMeta, KernelError, KernelResult, RowVisitor, Version};
 
 impl LogSegment {
     /// The listed checkpoint file when it is a standalone adaptiveMetadata checkpoint, or `None`
@@ -65,12 +65,11 @@ pub(super) fn assemble_standalone_checkpoint_action(
     source: &str,
 ) -> KernelResult<CheckpointAction> {
     let action = visitor.into_checkpoint_action(source)?;
-    let file_version_i64 = version_as_i64(file_version)?;
     require!(
-        action.version == file_version_i64,
+        action.version == file_version,
         KernelError::generic(format!(
             "{source} has checkpointMetadata.version {}, expected the file's version \
-             {file_version_i64}",
+             {file_version}",
             action.version
         ))
     );

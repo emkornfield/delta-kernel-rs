@@ -29,9 +29,7 @@ use crate::log_segment::{CheckpointActionSource, scan_domain_metadata_actions};
 use crate::path::{LogRoot, ParsedLogPath};
 use crate::schema::SchemaRef;
 use crate::snapshot::SnapshotRef;
-use crate::{
-    Engine, FileMeta, KernelError, KernelResult, KernelResultIterator, Version, version_as_i64,
-};
+use crate::{Engine, FileMeta, KernelError, KernelResult, KernelResultIterator, Version};
 
 /// Returns the output schema and the reconciled file actions of the window `(contentRoot.version,
 /// n]`, where `snapshot` is at version n and `action` is the standalone checkpoint's action at n.
@@ -161,7 +159,7 @@ pub(super) fn compute_standalone_non_file_state(
     // The predecessor's file actions are gap_file_actions' concern. Here the listed checkpoint
     // only has to be one whose state `base` carries.
     listed_predecessor(snapshot, engine)?;
-    let base_version = non_negative_version(base.version(), "Checkpoint version")?;
+    let base_version = base.version();
 
     let window = snapshot.log_segment().segment_after_version(base_version)?;
     // TODO: the window is read here for transactions and domain metadata and again for file
@@ -216,7 +214,7 @@ pub(super) fn compute_standalone_non_file_state(
     )?;
     let table_config = snapshot.table_configuration();
     Ok(CheckpointAction {
-        version: version_as_i64(snapshot.version())?,
+        version: snapshot.version(),
         content_root: base.content_root.clone(),
         protocol: table_config.protocol().clone(),
         metadata: table_config.metadata().clone(),
@@ -248,7 +246,7 @@ fn listed_predecessor(
     let Some(listed_version) = snapshot.log_segment().checkpoint_version else {
         return Ok(None);
     };
-    if version_as_i64(listed_version)? < base.version() {
+    if listed_version < base.version() {
         return Ok(None);
     }
     match &resolved.source {

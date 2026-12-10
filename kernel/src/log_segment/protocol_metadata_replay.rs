@@ -87,7 +87,7 @@ impl LogSegment {
         // Replay's captured checkpoint action is only used when newer than the listed checkpoint,
         // or when it is that checkpoint's own action and it passes the pointer check.
         #[cfg(feature = "adaptive-metadata-in-dev")]
-        let listed_checkpoint = self.checkpoint_version.map(version_as_i64).transpose()?;
+        let listed_checkpoint = self.checkpoint_version;
 
         // We didn't return above, so we need to do log replay to find P&M.
         //
@@ -626,7 +626,7 @@ impl PmReplaySegment {
             // Without a listed commit containing the pointed action, the newest commit's own
             // action (if any) bounds the range; otherwise every older commit is read.
             None => match &newest.checkpoint {
-                Some((_, action)) => (Some(as_version(action.version())?), None),
+                Some((_, action)) => (Some(action.version()), None),
                 None => (None, None),
             },
         };
@@ -811,7 +811,7 @@ impl PmCandidate {
     fn into_resolution(
         self,
         source: ProtocolMetadataSource,
-        #[cfg(feature = "adaptive-metadata-in-dev")] listed_checkpoint: Option<i64>,
+        #[cfg(feature = "adaptive-metadata-in-dev")] listed_checkpoint: Option<Version>,
         #[cfg(feature = "adaptive-metadata-in-dev")] listed_file: Option<&ParsedLogPath<FileMeta>>,
         #[cfg(feature = "adaptive-metadata-in-dev")] newest_commit_info_read: bool,
     ) -> PmResolution {
@@ -1101,7 +1101,7 @@ fn standalone_capture(
     let LastManifestCommitResolution::Resolved(Some(pointer)) = pointer else {
         return None;
     };
-    let matches = pointer.version <= action.version()
+    let matches = Version::try_from(pointer.version).is_ok_and(|v| v <= action.version())
         && pointer.content_root_version == action.content_root_version();
     matches.then(|| ResolvedCheckpointAction {
         action: Arc::new(action),
@@ -1124,7 +1124,8 @@ fn is_final<T>(winner: &Option<(i64, T)>, batch_version: Option<i64>) -> bool {
 /// `checkpointMetadata.version`.
 #[cfg(feature = "adaptive-metadata-in-dev")]
 fn checkpoint_pm(checkpoint: &CheckpointAction) -> ((i64, Protocol), (i64, Metadata)) {
-    let version = checkpoint.version();
+    // Only actions parsed from the log reach replay, and parsing read the version from an i64.
+    let version = i64::try_from(checkpoint.version()).unwrap_or(i64::MAX);
     (
         (version, checkpoint.protocol().clone()),
         (version, checkpoint.metadata().clone()),

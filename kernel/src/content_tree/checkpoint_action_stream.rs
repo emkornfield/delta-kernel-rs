@@ -280,7 +280,7 @@ mod tests {
         Action, TestCancellationToken, assert_result_error_with_message,
         test_schema_flat_with_column_mapping,
     };
-    use crate::{CancellationTokenRef, Error, Version};
+    use crate::{CancellationTokenRef, Error, Version, version_as_i64};
 
     const TABLE_ROOT: &str = "memory:///";
     const ROOT_PATH: &str = "metadata/root.parquet";
@@ -340,7 +340,7 @@ mod tests {
     ) -> KernelResult<Vec<BatchPaths>> {
         let source = CheckpointActionSource::ManifestCommit {
             pointer: LastManifestCommit {
-                version: checkpoint.version(),
+                version: version_as_i64(checkpoint.version())?,
                 content_root_version: checkpoint.content_root_version(),
             },
             superseded_standalone: None,
@@ -571,11 +571,10 @@ mod tests {
     }
 
     #[rstest]
-    #[case::negative(-1, -1, "version -1 is outside the log segment's versions 0..=3")]
     #[case::after_segment_end(4, 4, "version 4 is outside the log segment's versions 0..=3")]
     #[case::older_content_root(2, 1, "content root version 1 is older than its version 2")]
     fn rejects_checkpoint_action_versions_it_cannot_read(
-        #[case] version: i64,
+        #[case] version: Version,
         #[case] content_root_version: i64,
         #[case] message: &str,
     ) {

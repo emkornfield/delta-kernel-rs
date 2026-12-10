@@ -426,7 +426,7 @@ impl CheckpointWriter {
             Some(base) => {
                 // Checkpoint versions must increase, so the new action cannot reuse the base's
                 // version.
-                let version = version_as_i64(snapshot.version())?;
+                let version = snapshot.version();
                 if base.version() >= version {
                     return Err(Error::Kernel(KernelError::checkpoint_write(format!(
                         "Cannot checkpoint version {version}: the latest checkpoint action is at \

@@ -62,7 +62,7 @@ impl LogSegment {
             Some(pointer) if pointer.version > file_version => {
                 Ok(Some(CheckpointActionSource::ManifestCommit {
                     pointer,
-                    superseded_standalone: Some(file_version),
+                    superseded_standalone: Some(file.version),
                 }))
             }
             Some(pointer) => Ok(Some(CheckpointActionSource::Standalone {

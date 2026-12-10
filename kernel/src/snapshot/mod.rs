@@ -928,7 +928,7 @@ impl Snapshot {
         };
         #[cfg(feature = "adaptive-metadata-in-dev")]
         if let Some(checkpoint) = self.latest_checkpoint_action(engine)?
-            && !Version::try_from(checkpoint.version()).is_ok_and(|v| v <= base.version)
+            && checkpoint.version() > base.version
         {
             return Ok(None);
         }
@@ -2271,7 +2271,7 @@ impl Snapshot {
         }
         #[cfg(feature = "adaptive-metadata-in-dev")]
         if let Some(action) = self.latest_checkpoint_action(engine)? {
-            return Ok(action.version >= version_as_i64(self.version())?);
+            return Ok(action.version >= self.version());
         }
         Ok(false)
     }
