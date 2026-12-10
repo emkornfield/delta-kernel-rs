@@ -19,7 +19,7 @@ use std::sync::LazyLock;
 
 use bytes::Bytes;
 pub(crate) use checkpoint_action_stream::{
-    read_checkpoint_action, read_standalone_checkpoint_file_actions,
+    read_checkpoint_action, read_non_add_actions, read_standalone_checkpoint_file_actions,
 };
 use delta_kernel_derive::ToSchema;
 pub(crate) use reader::AmtStatsRequest;
