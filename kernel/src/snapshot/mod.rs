@@ -339,7 +339,7 @@ impl Snapshot {
 
     /// `captured_checkpoint_action` is the latest checkpoint action when the build already has it
     /// in hand; `None` means not captured, not known absent. Replay has already checked it, so it
-    /// is trusted as is.
+    /// is trusted as is. An embedded hint action may take precedence.
     /// `last_manifest_commit` is how the build resolved `lastManifestCommit` without the CRC. A CRC
     /// at the snapshot version takes precedence, since it records the value authoritatively,
     /// including its absence.
@@ -367,6 +367,22 @@ impl Snapshot {
             (Some(crc), _) => OnceLock::from(crc.last_manifest_commit_opt.clone()),
             (None, LastManifestCommitResolution::Resolved(resolved)) => OnceLock::from(resolved),
             (None, LastManifestCommitResolution::Unresolved) => OnceLock::new(),
+        };
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        let captured_checkpoint_action = {
+            let hint = log_segment.amt_hint_with_action();
+            match (hint, last_manifest_commit.get()) {
+                // A captured pointer action can be older than the hint's action.
+                (Some(hint), Some(pointer))
+                    if hint
+                        .preferred_amt_action(pointer.as_ref())
+                        .is_ok_and(|action| action.is_none()) =>
+                {
+                    captured_checkpoint_action
+                }
+                (Some(_), _) => None,
+                (None, _) => captured_checkpoint_action,
+            }
         };
         Self {
             span,
@@ -468,7 +484,10 @@ impl Snapshot {
 
     /// The latest AMT `checkpoint` action this snapshot covers, or `None` when the table has no
     /// checkpoint action at this version (a classic non-AMT table, or an AMT table that has none
-    /// yet). Served from memory when the build captured it. Otherwise it is read from the
+    /// yet). Served from memory when the build captured it. The hint's embedded action takes
+    /// precedence when its content root is newer than the one named by
+    /// [`Self::last_manifest_commit`], or its manifest commit is newer on a tie. Otherwise it is
+    /// read from the
     /// standalone checkpoint file this segment lists, unless a later manifest commit supersedes
     /// that file, or else from the manifest commit that [`Self::last_manifest_commit`] names.
     ///
@@ -519,10 +538,28 @@ impl Snapshot {
         if let Some(cached) = self.checkpoint_action.get() {
             return Ok(cached.clone());
         }
-        let resolved = self
-            .log_segment
-            .latest_checkpoint_action(engine, || self.last_manifest_commit(engine))?
-            .map(Arc::new);
+        // The pointer is only read eagerly for a hint that embeds an action. Otherwise the log
+        // segment reads it lazily, because a standalone checkpoint can stand without one.
+        let hint_action = match self.log_segment.amt_hint_with_action() {
+            Some(hint) => {
+                let pointer = self.last_manifest_commit(engine)?;
+                hint.preferred_amt_action(pointer.as_ref())?
+                    .zip(hint.amt_manifest_commit_version())
+            }
+            None => None,
+        };
+        let resolved = match hint_action {
+            Some((action, manifest_commit_version)) => {
+                Some(ResolvedCheckpointAction::from_manifest_commit(
+                    version_as_i64(manifest_commit_version)?,
+                    action.clone(),
+                ))
+            }
+            None => self
+                .log_segment
+                .latest_checkpoint_action(engine, || self.last_manifest_commit(engine))?,
+        }
+        .map(Arc::new);
         // A concurrent caller may win the race to fill the cell; both read the same file.
         let _ = self.checkpoint_action.set(resolved.clone());
         Ok(resolved)

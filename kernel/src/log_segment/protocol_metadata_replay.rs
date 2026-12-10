@@ -55,7 +55,7 @@ use crate::schema::{
 use crate::table_features::TableFeature;
 use crate::{Engine, EngineData, KernelError, KernelResult, KernelResultIterator, version_as_i64};
 #[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::{FileMeta, Version};
+use crate::{FileMeta, Version, as_version};
 
 impl LogSegment {
     /// Read the latest Protocol and Metadata from this log segment, using CRC when available.
@@ -141,11 +141,15 @@ impl LogSegment {
 
         // Case 3: Full P&M log replay.
         // A listed checkpoint file truncates the log listing and holds the P&M as of where the
-        // replay starts. Without one, the P&M may be only in the checkpoint action that the newest
-        // commit's `lastManifestCommit` points at.
+        // replay starts. Without one, P&M may come from a manifest commit or the hint's action.
         let candidate = match self.checkpoint_version {
             Some(_) => self.replay_for_pm(engine)?,
-            None => self.replay_for_pm_with_unbounded_segment(engine)?,
+            None => {
+                let candidate = self.replay_for_pm_with_unbounded_segment(engine)?;
+                #[cfg(feature = "adaptive-metadata-in-dev")]
+                let candidate = self.seed_with_amt_base(candidate);
+                candidate
+            }
         };
         #[cfg(feature = "adaptive-metadata-in-dev")]
         let newest_commit_info_read = self.replay_read_newest_commit_info(&candidate)?;
@@ -182,8 +186,19 @@ impl LogSegment {
         )
     }
 
+    /// Uses the AMT base's protocol and metadata when replay found no newer values.
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    fn seed_with_amt_base(&self, mut candidate: PmCandidate) -> PmCandidate {
+        if let Some(action) = self.amt_base().and_then(|base| base.checkpoint_action) {
+            let (protocol, metadata) = checkpoint_pm(action);
+            candidate.protocol = newer(Some(protocol), candidate.protocol);
+            candidate.metadata = newer(Some(metadata), candidate.metadata);
+        }
+        candidate
+    }
+
     /// [`Self::replay_for_pm`] for a segment that no CRC or checkpoint file bounds, whose P&M may
-    /// be only in the checkpoint action the newest commit's `lastManifestCommit` points at.
+    /// be only in the checkpoint action pointed to by `lastManifestCommit` or embedded in the hint.
     fn replay_for_pm_with_unbounded_segment(
         &self,
         engine: &dyn Engine,
@@ -203,10 +218,6 @@ impl LogSegment {
                 }
                 let Some(older) = PmReplaySegment::older_commits(self, &newest_pm_candidate)?
                 else {
-                    // Nothing older to read: the segment has no older commits, or the newest
-                    // commit's own checkpoint action has the P&M as of the commit before it. A P
-                    // or M that is still missing is reported upstream, by the snapshot build that
-                    // consumes this resolution.
                     return Ok(newest_pm_candidate);
                 };
                 return reader.replay(engine, self, older, newest_pm_candidate);
@@ -1130,14 +1141,6 @@ fn checkpoint_pm(checkpoint: &CheckpointAction) -> ((i64, Protocol), (i64, Metad
         (version, checkpoint.protocol().clone()),
         (version, checkpoint.metadata().clone()),
     )
-}
-
-/// Converts a log version read as `i64` to a [`Version`].
-#[cfg(feature = "adaptive-metadata-in-dev")]
-fn as_version(version: i64) -> KernelResult<Version> {
-    Version::try_from(version).map_err(|_| {
-        KernelError::invalid_log_segment(format!("Delta log version {version} is negative"))
-    })
 }
 
 /// The higher-versioned of `a` and `b`; on a tie, `b` wins.
