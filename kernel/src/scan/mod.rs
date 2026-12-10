@@ -108,7 +108,7 @@ pub(crate) mod transform_spec;
 pub(crate) mod test_utils;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub(crate) static COMMIT_READ_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     (&ADD_FIELD),

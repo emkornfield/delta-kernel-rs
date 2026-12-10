@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use itertools::Itertools as _;
 use serde_json::{Value, from_slice, json};
 use tempfile::tempdir;
 #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -22,7 +24,7 @@ use crate::actions::{
 };
 use crate::actions::{Add, Metadata, Protocol};
 #[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::actions::{CheckpointAction, DomainMetadata, SetTransaction};
+use crate::actions::{CheckpointAction, DomainMetadata, LastManifestCommit, SetTransaction};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::arrow::array::StringArray;
 use crate::arrow::array::{
@@ -43,13 +45,21 @@ use crate::checkpoint::{
     V2CheckpointConfig,
 };
 use crate::committer::FileSystemCommitter;
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::committer::{CommitMetadata, CommitResponse, Committer, PublishMetadata};
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::content_tree::test_utils::added_data_entry;
 use crate::engine::DelegatingEngine;
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
 use crate::engine::sync::SyncEngine;
 use crate::log_replay::HasSelectionVector;
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::log_segment::CheckpointActionSource;
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;
 use crate::object_store::path::Path;
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::scan::tests::get_files_for_scan;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::schema::StructType;
 use crate::schema::{DataType as KernelDataType, StructField, schema_ref};
@@ -61,7 +71,8 @@ use crate::transaction::create_table::create_table;
 use crate::unit_test_utils::Action;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::unit_test_utils::adaptive_metadata_fixtures::{
-    minimal_checkpoint_action, setup_table, write_commit_after_manifest_commit,
+    add_files_with_one_record, commit_files, commit_root_manifest, minimal_checkpoint_action,
+    setup_adaptive_metadata_table, setup_table, write_commit_after_manifest_commit,
     write_manifest_commit,
 };
 #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -70,6 +81,8 @@ use crate::unit_test_utils::{
 };
 pub(super) use crate::unit_test_utils::{create_add_action, create_remove_action};
 use crate::{Engine, Error, FileMeta, KernelError, KernelResult, LogPath, Result, Snapshot};
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::{FilteredEngineData, KernelResultIterator};
 
 fn checkpoint_engine(engine: SyncEngine, declarative: bool) -> DelegatingEngine {
     let engine = DelegatingEngine::new(Arc::new(engine));
@@ -771,13 +784,17 @@ async fn test_no_checkpoint_on_unpublished_snapshot() -> Result<()> {
     Ok(())
 }
 
+/// Writes version 0 of an adaptiveMetadata table without a metadata tree, with `extra_features`
+/// on top of the features adaptiveMetadata needs.
 #[cfg(feature = "adaptive-metadata-in-dev")]
-async fn adaptive_metadata_table_without_tree(
-    later_commits: Vec<Vec<Action>>,
-) -> Result<(Arc<InMemory>, SyncEngine, SnapshotRef)> {
-    let (store, _) = new_in_memory_store();
-    let engine = SyncEngine::new_with_store(store.clone());
-    let config = adaptive_metadata_table_configuration(test_schema_flat_with_column_mapping(), &[]);
+async fn write_adaptive_metadata_table_without_tree(
+    store: &InMemory,
+    extra_features: &[TableFeature],
+) {
+    let config = adaptive_metadata_table_configuration(
+        test_schema_flat_with_column_mapping(),
+        extra_features,
+    );
     let commit = [
         json!({ "commitInfo": { "timestamp": 1, "inCommitTimestamp": 1 } }),
         json!({ "protocol": config.protocol() }),
@@ -785,9 +802,16 @@ async fn adaptive_metadata_table_without_tree(
     ]
     .map(|action| action.to_string())
     .join("\n");
-    add_commit("memory:///", store.as_ref(), 0, commit)
-        .await
-        .unwrap();
+    add_commit("memory:///", store, 0, commit).await.unwrap();
+}
+
+#[cfg(feature = "adaptive-metadata-in-dev")]
+async fn adaptive_metadata_table_without_tree(
+    later_commits: Vec<Vec<Action>>,
+) -> Result<(Arc<InMemory>, SyncEngine, SnapshotRef)> {
+    let (store, _) = new_in_memory_store();
+    let engine = SyncEngine::new_with_store(store.clone());
+    write_adaptive_metadata_table_without_tree(&store, &[]).await;
     for (version, actions) in (1..).zip(later_commits) {
         write_commit_to_store(&store, actions, version).await?;
     }
@@ -851,6 +875,165 @@ async fn test_adaptive_metadata_table_without_tree_rejects_v2_checkpoint() -> Re
         snapshot.checkpoint(&engine, Some(&spec)),
         "CheckpointSpec::V2 requires the v2Checkpoint table feature to be supported",
     );
+    Ok(())
+}
+
+#[cfg(feature = "adaptive-metadata-in-dev")]
+#[rstest::rstest]
+#[case::without_tree(false)]
+#[case::with_tree(true)]
+fn test_blind_appends_then_checkpoint_on_adaptive_metadata_table(
+    #[case] with_tree: bool,
+) -> Result<()> {
+    // GIVEN: an AMT table, optionally with a tree, and two blind append transactions.
+    let (engine, table_root) = setup_adaptive_metadata_table();
+    let mut expected = vec![];
+    if with_tree {
+        commit_root_manifest(
+            &engine,
+            &table_root,
+            "metadata/root.parquet",
+            &[added_data_entry("tree.parquet", 1, 1, 0, 0)],
+        );
+        expected.push("tree.parquet".to_string());
+    }
+    commit_files(&engine, &table_root, &["a.parquet", "b.parquet"], &[]);
+    let version = commit_files(&engine, &table_root, &["c.parquet"], &[]);
+    expected.extend(["a.parquet", "b.parquet", "c.parquet"].map(String::from));
+    expected.sort();
+
+    let snapshot = Snapshot::builder_for(table_root.clone()).build(&engine)?;
+    let paths = |snapshot: SnapshotRef| -> Result<Vec<String>> {
+        let scan = snapshot.scan_builder().build()?;
+        Ok(get_files_for_scan(scan, &engine)?
+            .into_iter()
+            .sorted()
+            .collect())
+    };
+    let before = paths(snapshot.clone())?;
+    assert_eq!(before, expected);
+
+    // WHEN: checkpointing the latest snapshot with a V1 spec.
+    let (result, checkpointed) = snapshot.checkpoint(&engine, Some(&CheckpointSpec::V1))?;
+
+    // THEN: a fresh snapshot sees the checkpoint and every tree and inline file.
+    assert_eq!(result, CheckpointWriteResult::Written);
+    assert_eq!(checkpointed.log_segment().checkpoint_version, Some(version));
+
+    let checkpoint_file = format!("_delta_log/{version:020}.checkpoint.parquet");
+    let log_files = ["_delta_log/_last_checkpoint", checkpoint_file.as_str()];
+    for file in log_files {
+        engine
+            .storage_handler()
+            .head(&table_root.join(file).map_err(KernelError::from)?)?;
+    }
+    let fresh = Snapshot::builder_for(table_root.clone()).build(&engine)?;
+    assert_eq!(fresh.log_segment().checkpoint_version, Some(version));
+    assert_eq!(paths(fresh.clone())?, before);
+    if with_tree {
+        assert_eq!(
+            fresh.last_manifest_commit(&engine)?,
+            Some(LastManifestCommit::new(1, 1)?)
+        );
+        let resolved = fresh
+            .resolved_checkpoint_action(&engine)?
+            .expect("checkpoint action");
+        assert!(matches!(
+            resolved.source,
+            CheckpointActionSource::Standalone { .. }
+        ));
+        assert_eq!(resolved.action.version(), version);
+        assert_eq!(resolved.action.path(), "memory:///metadata/root.parquet");
+        assert_eq!(resolved.action.content_root_version(), 1);
+    } else {
+        assert_eq!(fresh.latest_checkpoint_action(&engine)?, None);
+    }
+    Ok(())
+}
+
+/// A catalog committer that stages each commit under `_staged_commits` and publishes by copying the
+/// staged file into the log, as a catalog-managed table's catalog would.
+#[cfg(feature = "adaptive-metadata-in-dev")]
+struct StagingCommitter;
+
+#[cfg(feature = "adaptive-metadata-in-dev")]
+impl Committer for StagingCommitter {
+    fn commit(
+        &self,
+        engine: &dyn Engine,
+        actions: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
+        commit_metadata: CommitMetadata,
+    ) -> KernelResult<CommitResponse> {
+        let path = commit_metadata.staged_commit_path()?;
+        let size = engine
+            .json_handler()
+            .write_json_file(&path, Box::new(actions), false)?;
+        let file_meta = FileMeta::new(path, commit_metadata.in_commit_timestamp(), size);
+        Ok(CommitResponse::Committed { file_meta })
+    }
+
+    fn is_catalog_committer(&self) -> bool {
+        true
+    }
+
+    fn publish(&self, engine: &dyn Engine, publish_metadata: PublishMetadata) -> KernelResult<()> {
+        for commit in publish_metadata.commits_to_publish() {
+            let storage = engine.storage_handler();
+            let staged = storage.read_small_file((commit.location().clone(), None))?;
+            storage.put(commit.published_location(), staged, false)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "adaptive-metadata-in-dev")]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_blind_append_then_checkpoint_on_catalog_managed_adaptive_metadata_table() -> Result<()>
+{
+    // GIVEN: a catalog-managed AMT table without a tree and a staged blind append.
+    let (store, _) = new_in_memory_store();
+    let engine = SyncEngine::new_with_store(store.clone());
+    write_adaptive_metadata_table_without_tree(&store, &[TableFeature::CatalogManaged]).await;
+    let snapshot = Snapshot::builder_for("memory:///")
+        .with_max_catalog_version(0)
+        .build(&engine)?;
+    let mut txn = snapshot
+        .update_table(UpdateTableOperation::Write, "test", true)
+        .build(&engine, Box::new(StagingCommitter))?;
+    txn.add_files(add_files_with_one_record(&["a.parquet"]));
+    let committed = txn.commit(&engine)?.unwrap_committed();
+    let unpublished = committed
+        .post_commit_snapshot()
+        .expect("post-commit snapshot")
+        .clone();
+    assert_eq!(committed.commit_version(), 1);
+
+    // WHEN: checkpointing before publish.
+    let error = unpublished
+        .checkpoint(&engine, Some(&CheckpointSpec::V1))
+        .unwrap_err();
+    // THEN: the unpublished version is rejected.
+    assert!(matches!(
+        error,
+        Error::Kernel(KernelError::UnpublishedVersion(1))
+    ));
+    assert!(
+        error
+            .to_string()
+            .contains("Table version 1 has not been published to the Delta log")
+    );
+
+    // WHEN: publishing and checkpointing that version.
+    let published = unpublished.publish(&engine, &StagingCommitter)?;
+    let (result, _) = published.checkpoint(&engine, Some(&CheckpointSpec::V1))?;
+    // THEN: a fresh snapshot finds the checkpoint and the appended file.
+    assert_eq!(result, CheckpointWriteResult::Written);
+    let fresh = Snapshot::builder_for("memory:///")
+        .with_max_catalog_version(1)
+        .build(&engine)?;
+    assert_eq!(fresh.log_segment().checkpoint_version, Some(1));
+    let live_paths = get_files_for_scan(fresh.scan_builder().build()?, &engine)?;
+    assert_eq!(live_paths, ["a.parquet"]);
     Ok(())
 }
 

@@ -960,12 +960,15 @@ pub(crate) mod adaptive_metadata_fixtures {
         adds: &[&str],
         removes: &[&str],
     ) -> Version {
-        let adds = (!adds.is_empty()).then(|| {
-            let batch = nullable_add_files(adds);
-            let batch = replace_column(&batch, "stats", one_record_stats(&batch));
-            Box::new(ArrowEngineData::new(batch)) as Box<dyn EngineData>
-        });
+        let adds = (!adds.is_empty()).then(|| add_files_with_one_record(adds));
         commit_file_changes(engine, table_root, adds, removes)
+    }
+
+    /// The add-file write metadata of a 1-byte, one-record file at each path of `paths`.
+    pub(crate) fn add_files_with_one_record(paths: &[&str]) -> Box<dyn EngineData> {
+        let batch = nullable_add_files(paths);
+        let batch = replace_column(&batch, "stats", one_record_stats(&batch));
+        Box::new(ArrowEngineData::new(batch))
     }
 
     /// Like [`commit_files`], but adds the files `adds` describes, a batch of the transaction's
