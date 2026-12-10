@@ -13,10 +13,22 @@ use crate::content_tree::read_non_add_actions;
 use crate::crc::{Crc, CrcDelta, DomainMetadataState, SetTransactionState, merge_domain_metadata};
 use crate::error::KernelError;
 use crate::log_segment::scan_domain_metadata_actions;
+use crate::metrics::CheckpointEntrySource;
 use crate::path::LogRoot;
 use crate::snapshot::{Snapshot, SnapshotRef};
 use crate::table_configuration::TableConfiguration;
 use crate::{Engine, FileMeta, KernelResult, Version, version_as_i64};
+
+/// A `checkpoint` action computed by [`RootManifestFile::compute_checkpoint_action`], with the
+/// `CheckpointActionComputed` metrics only the computation knows.
+pub(super) struct ComputedCheckpointAction {
+    pub(super) action: CheckpointAction,
+    pub(super) txn_source: CheckpointEntrySource,
+    pub(super) domain_metadata_source: CheckpointEntrySource,
+    pub(super) num_log_commits_replayed: u64,
+    pub(super) num_txn_sidecars_read: u64,
+    pub(super) num_domain_metadata_sidecars_read: u64,
+}
 
 /// A pointer to an on-disk root manifest file to be committed as the table's content root via a
 /// `checkpoint` action.
@@ -46,7 +58,7 @@ impl RootManifestFile {
         table_config: &TableConfiguration,
         dm_changes: &[DomainMetadata],
         set_transactions: &[SetTransaction],
-    ) -> KernelResult<CheckpointAction> {
+    ) -> KernelResult<ComputedCheckpointAction> {
         if let Some(standalone) = self
             .read_snapshot
             .latest_standalone_checkpoint_version(engine)?
@@ -62,33 +74,35 @@ impl RootManifestFile {
         let txns_in_crc = crc.is_some_and(SetTransaction::complete_in_crc);
         let domains_in_crc = crc.is_some_and(DomainMetadata::complete_in_crc);
         // The checkpoint action is only needed for a kind the CRC doesn't hold in full.
-        let (txn_base, domain_base) = if txns_in_crc && domains_in_crc {
-            (None, None)
+        let action = if txns_in_crc && domains_in_crc {
+            None
         } else {
-            let action = snapshot.latest_checkpoint_action(engine)?;
-            (
-                action.clone().filter(|_| !txns_in_crc),
-                action.filter(|_| !domains_in_crc),
-            )
+            snapshot.latest_checkpoint_action(engine)?
         };
-        let log_changes = match txn_base.as_deref().or(domain_base.as_deref()) {
-            Some(action) => changes_after_checkpoint_action(engine, snapshot, action)?,
-            None => CrcDelta::default(),
-        };
+        let txn_base = CheckpointEntryBase::new(txns_in_crc, action.as_deref());
+        let domain_base = CheckpointEntryBase::new(domains_in_crc, action.as_deref());
+        let (log_changes, num_log_commits_replayed) =
+            match txn_base.action().or(domain_base.action()) {
+                Some(action) => {
+                    let changes = changes_after_checkpoint_action(engine, snapshot, action)?;
+                    (changes, snapshot.version() - action.version())
+                }
+                None => (CrcDelta::default(), 0),
+            };
 
         let log_root = LogRoot::new(snapshot.table_root().clone())?;
-        let (mut transactions, txn_sidecars) = checkpoint_entries(
+        let mut transactions = checkpoint_entries(
             engine,
             snapshot,
-            txn_base.as_deref(),
+            txn_base,
             &log_root,
             log_changes.set_transactions,
             set_transactions,
         )?;
-        let (domain_metadata, domain_metadata_sidecars) = checkpoint_entries(
+        let domain_metadata = checkpoint_entries(
             engine,
             snapshot,
-            domain_base.as_deref(),
+            domain_base,
             &log_root,
             log_changes.domain_metadata,
             dm_changes,
@@ -97,21 +111,34 @@ impl RootManifestFile {
         // survives depends on whether it was inline or in a kept sidecar.
         let expiration_timestamp =
             calculate_transaction_expiration_timestamp(table_config.table_properties())?;
-        transactions.retain(|_, txn| !txn.is_expired(expiration_timestamp));
+        transactions
+            .entries
+            .retain(|_, txn| !txn.is_expired(expiration_timestamp));
 
         let content_root_version = version_as_i64(commit_version)?;
         let size = i64::try_from(self.file.size)
             .map_err(|_| KernelError::generic("root manifest file size exceeds i64::MAX"))?;
-        let path = self.file.location.to_string();
-        Ok(CheckpointAction {
+        let action = CheckpointAction {
             version: commit_version,
-            content_root: ContentRoot::new(path, size, content_root_version),
+            content_root: ContentRoot::new(
+                self.file.location.to_string(),
+                size,
+                content_root_version,
+            ),
             protocol: table_config.protocol().clone(),
             metadata: table_config.metadata().clone(),
-            transactions: transactions.into_values().collect(),
-            domain_metadata: domain_metadata.into_values().collect(),
-            txn_sidecars,
-            domain_metadata_sidecars,
+            transactions: transactions.entries.into_values().collect(),
+            domain_metadata: domain_metadata.entries.into_values().collect(),
+            txn_sidecars: transactions.sidecars,
+            domain_metadata_sidecars: domain_metadata.sidecars,
+        };
+        Ok(ComputedCheckpointAction {
+            action,
+            txn_source: transactions.source,
+            domain_metadata_source: domain_metadata.source,
+            num_log_commits_replayed,
+            num_txn_sidecars_read: transactions.num_sidecars_read,
+            num_domain_metadata_sidecars_read: domain_metadata.num_sidecars_read,
         })
     }
 }
@@ -234,29 +261,74 @@ fn changes_after_checkpoint_action(
         .build_crc_delta_from_base(engine, base, None)
 }
 
-/// Returns the `T` entries for the new checkpoint action, and the sidecars it keeps.
+/// Where a new checkpoint action's entries of one kind start from.
+#[derive(Clone, Copy)]
+enum CheckpointEntryBase<'a> {
+    /// The CRC, which holds every entry of this kind.
+    Crc,
+    /// The snapshot's state, because the table has no checkpoint action.
+    Snapshot,
+    /// The latest checkpoint action.
+    Action(&'a CheckpointAction),
+}
+
+impl<'a> CheckpointEntryBase<'a> {
+    fn new(in_crc: bool, action: Option<&'a CheckpointAction>) -> Self {
+        match (in_crc, action) {
+            (true, _) => Self::Crc,
+            (false, None) => Self::Snapshot,
+            (false, Some(action)) => Self::Action(action),
+        }
+    }
+
+    fn action(self) -> Option<&'a CheckpointAction> {
+        match self {
+            Self::Action(action) => Some(action),
+            Self::Crc | Self::Snapshot => None,
+        }
+    }
+}
+
+/// The `T` entries for a new checkpoint action, the sidecars it keeps, where they came from, and
+/// how many of the checkpoint action's sidecars were read to compute them.
+struct CheckpointEntries<T> {
+    entries: HashMap<String, T>,
+    sidecars: Vec<Sidecar>,
+    source: CheckpointEntrySource,
+    num_sidecars_read: u64,
+}
+
+/// Returns the new checkpoint action's `T` entries, the sidecars it keeps, and their source.
 ///
-/// With a `base` checkpoint action, `log_changes` (the log commits after `base`) and then
-/// `txn_changes` are applied to it. Without one, `txn_changes` apply to the snapshot's state.
+/// From a [`CheckpointEntryBase::Action`] base, `log_changes` (the log commits after the action)
+/// and then `txn_changes` are applied to it. Otherwise `txn_changes` apply to the snapshot's state.
 fn checkpoint_entries<T: CheckpointActionEntry>(
     engine: &dyn Engine,
     snapshot: &Snapshot,
-    base: Option<&CheckpointAction>,
+    base: CheckpointEntryBase<'_>,
     log_root: &LogRoot,
     log_changes: HashMap<String, T>,
     txn_changes: &[T],
-) -> KernelResult<(HashMap<String, T>, Vec<Sidecar>)> {
-    let Some(base) = base else {
-        // There's no base when no checkpoint action exists or the CRC holds this type in full. A
-        // complete CRC doesn't say what changed since the action, so keeping the action's sidecars
-        // would mean reading them to find touched entries.
-        let mut entries = T::read_from_snapshot(snapshot, engine)?;
-        T::apply(&mut entries, keyed(txn_changes).collect());
-        return Ok((entries, Vec::new()));
+) -> KernelResult<CheckpointEntries<T>> {
+    let source = match base {
+        CheckpointEntryBase::Action(action) => {
+            let mut changes = log_changes;
+            changes.extend(keyed(txn_changes));
+            return fold_into_checkpoint_action(engine, action, log_root, changes);
+        }
+        // A complete CRC doesn't say what changed since the checkpoint action, so keeping the
+        // action's sidecars would mean reading them to find touched entries.
+        CheckpointEntryBase::Crc => CheckpointEntrySource::Crc,
+        CheckpointEntryBase::Snapshot => CheckpointEntrySource::Snapshot,
     };
-    let mut changes = log_changes;
-    changes.extend(keyed(txn_changes));
-    fold_into_checkpoint_action(engine, base, log_root, changes)
+    let mut entries = T::read_from_snapshot(snapshot, engine)?;
+    T::apply(&mut entries, keyed(txn_changes).collect());
+    Ok(CheckpointEntries {
+        entries,
+        sidecars: Vec::new(),
+        source,
+        num_sidecars_read: 0,
+    })
 }
 
 /// Applies `changes` to `action`'s inline `T` entries, keeping its sidecars unless a change
@@ -266,7 +338,7 @@ fn fold_into_checkpoint_action<T: CheckpointActionEntry>(
     action: &CheckpointAction,
     log_root: &LogRoot,
     changes: HashMap<String, T>,
-) -> KernelResult<(HashMap<String, T>, Vec<Sidecar>)> {
+) -> KernelResult<CheckpointEntries<T>> {
     // Readers keep the first occurrence of a key, so this must too.
     let mut inline = HashMap::new();
     for (key, entry) in keyed(T::inline(action)) {
@@ -277,15 +349,29 @@ fn fold_into_checkpoint_action<T: CheckpointActionEntry>(
     // the sidecars and moving them inline.
     // TODO(#2866): rewrite only the affected sidecars.
     let not_inline = || changes.keys().filter(|key| !inline.contains_key(*key));
-    if !sidecars.is_empty() && not_inline().next().is_some() {
+    let num_sidecars_read = match not_inline().next() {
+        Some(_) => sidecars.len() as u64,
+        None => 0,
+    };
+    if num_sidecars_read > 0 {
         let mut action_entries = T::read_from_action(engine, action, log_root)?;
         if not_inline().any(|key| action_entries.contains_key(key)) {
             T::apply(&mut action_entries, changes);
-            return Ok((action_entries, Vec::new()));
+            return Ok(CheckpointEntries {
+                entries: action_entries,
+                sidecars: Vec::new(),
+                source: CheckpointEntrySource::SidecarsInlined,
+                num_sidecars_read,
+            });
         }
     }
     T::apply(&mut inline, changes);
-    Ok((inline, sidecars.to_vec()))
+    Ok(CheckpointEntries {
+        entries: inline,
+        sidecars: sidecars.to_vec(),
+        source: CheckpointEntrySource::CheckpointAction,
+        num_sidecars_read,
+    })
 }
 
 fn keyed<T: CheckpointActionEntry>(entries: &[T]) -> impl Iterator<Item = (String, T)> + '_ {
@@ -307,6 +393,7 @@ mod tests {
     use crate::actions::{LastManifestCommit, METADATA_NAME, PROTOCOL_NAME, get_commit_schema};
     use crate::committer::FileSystemCommitter;
     use crate::engine::sync::SyncEngine;
+    use crate::metrics::{MetricEvent, TableType};
     use crate::schema::schema_ref;
     use crate::snapshot::Snapshot;
     use crate::transaction::Transaction;
@@ -318,8 +405,9 @@ mod tests {
         write_standalone_checkpoint, write_txn_sidecar,
     };
     use crate::unit_test_utils::{
-        MockTableConfigurationBuilder, assert_result_error_with_message, commit_on_latest,
-        parse_json_batch, string_array_to_engine_data,
+        CapturingReporter, MockTableConfigurationBuilder, assert_result_error_with_message,
+        commit_on_latest, install_thread_local_metrics_reporter, parse_json_batch,
+        string_array_to_engine_data,
     };
     use crate::{KernelResult, Result, create_row};
 
@@ -363,13 +451,7 @@ mod tests {
             "{}".to_string(),
         )];
         let set_transactions = vec![SetTransaction::new("app-1".to_string(), 1, Some(0))];
-        let checkpoint = manifest.compute_checkpoint_action(
-            &engine,
-            1,
-            snapshot.table_configuration(),
-            &dm_changes,
-            &set_transactions,
-        )?;
+        let checkpoint = compute_next(&manifest, &engine, &dm_changes, &set_transactions)?.action;
 
         assert_eq!(checkpoint.version(), 1);
         assert_eq!(checkpoint.path(), manifest.file.location.as_str());
@@ -402,13 +484,7 @@ mod tests {
             snapshot.clone(),
         );
 
-        let checkpoint = manifest.compute_checkpoint_action(
-            &engine,
-            2,
-            snapshot.table_configuration(),
-            &[],
-            &[],
-        )?;
+        let checkpoint = compute_next(&manifest, &engine, &[], &[])?.action;
         assert_eq!(checkpoint.path(), manifest.file.location.as_str());
         Ok(())
     }
@@ -426,7 +502,7 @@ mod tests {
         log_domains: Vec<DomainMetadata>,
         log_txns: Vec<SetTransaction>,
         set_transactions: &[SetTransaction],
-    ) -> Result<CheckpointAction> {
+    ) -> Result<ComputedCheckpointAction> {
         let (engine, table_root) = setup_table()?;
         let mut checkpoint = minimal_checkpoint_action("metadata/root-v1.parquet", 1)?;
         checkpoint.domain_metadata = vec![domain("a", "1")];
@@ -448,16 +524,32 @@ mod tests {
         table_root: &Url,
         dm_changes: &[DomainMetadata],
         set_transactions: &[SetTransaction],
-    ) -> Result<CheckpointAction> {
+    ) -> Result<ComputedCheckpointAction> {
         let snapshot = Snapshot::builder_for(table_root.clone()).build(engine)?;
-        let manifest = root_manifest(table_root, "metadata/root.parquet", 2048, snapshot.clone());
-        Ok(manifest.compute_checkpoint_action(
+        let manifest = root_manifest(table_root, "metadata/root.parquet", 2048, snapshot);
+        Ok(compute_next(
+            &manifest,
+            engine,
+            dm_changes,
+            set_transactions,
+        )?)
+    }
+
+    /// Computes the checkpoint action of the commit right after `manifest`'s read snapshot.
+    fn compute_next(
+        manifest: &RootManifestFile,
+        engine: &SyncEngine,
+        dm_changes: &[DomainMetadata],
+        set_transactions: &[SetTransaction],
+    ) -> KernelResult<ComputedCheckpointAction> {
+        let snapshot = &manifest.read_snapshot;
+        manifest.compute_checkpoint_action(
             engine,
             snapshot.version() + 1,
             snapshot.table_configuration(),
             dm_changes,
             set_transactions,
-        )?)
+        )
     }
 
     /// Adds `txns` and `domains` to `txn`, removing each domain tombstoned in `domains`.
@@ -546,7 +638,18 @@ mod tests {
         #[case] expected_domain_metadata: Vec<DomainMetadata>,
         #[case] expected_txns: Vec<SetTransaction>,
     ) -> Result<()> {
-        let mut checkpoint = checkpoint_action_after(log_domains, log_txns, &[])?;
+        let num_log_commits = (log_domains.len() + log_txns.len()) as u64;
+        let computed = checkpoint_action_after(log_domains, log_txns, &[])?;
+        assert_eq!(computed.num_log_commits_replayed, num_log_commits);
+        // The action has no sidecars, so even changes to keys that aren't inline read none.
+        assert_eq!(
+            (
+                computed.num_txn_sidecars_read,
+                computed.num_domain_metadata_sidecars_read
+            ),
+            (0, 0)
+        );
+        let mut checkpoint = computed.action;
         checkpoint
             .domain_metadata
             .sort_by(|a, b| a.domain().cmp(b.domain()));
@@ -561,7 +664,7 @@ mod tests {
     #[test]
     fn compute_checkpoint_action_transaction_overrides_logged_txn() -> Result<()> {
         let checkpoint =
-            checkpoint_action_after(vec![], vec![txn("app-1", 7)], &[txn("app-1", 9)])?;
+            checkpoint_action_after(vec![], vec![txn("app-1", 7)], &[txn("app-1", 9)])?.action;
         assert_eq!(checkpoint.transactions, [txn("app-1", 9)]);
         Ok(())
     }
@@ -609,12 +712,28 @@ mod tests {
         write_commit_after_manifest_commit(&engine, &table_root, 4, 2, txn_commit(4))?;
 
         let result = compute_at_latest(&engine, &table_root, &[], &[]);
-        match expected_error {
-            Some(message) => assert_result_error_with_message(result, message),
+        let Some(message) = expected_error else {
             // The checkpoint action at version 2 holds no txns, so `app` comes from the commits
             // after it.
-            None => assert_eq!(result?.transactions, [txn("app", 4)]),
-        }
+            assert_eq!(result?.action.transactions, [txn("app", 4)]);
+            return Ok(());
+        };
+        assert_result_error_with_message(result, message);
+
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
+        let root_manifest = manifest_file(&format!("{table_root}metadata/root-v5.parquet"), 1024)?;
+        let commit = commit_on_latest(&engine, &table_root, |txn| {
+            txn.with_root_manifest_file(root_manifest)
+        });
+        assert_result_error_with_message(commit, message);
+        let events = reporter.events();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, MetricEvent::CheckpointActionComputed(_))),
+            "a failed computation reports no event: {events:?}"
+        );
         Ok(())
     }
 
@@ -685,13 +804,15 @@ mod tests {
             )])
             .build();
         let set_transactions: Vec<_> = changed.into_iter().map(|key| txn(key, 6)).collect();
-        let checkpoint = manifest.compute_checkpoint_action(
-            &engine,
-            commit_version,
-            &table_config,
-            &[],
-            &set_transactions,
-        )?;
+        let checkpoint = manifest
+            .compute_checkpoint_action(
+                &engine,
+                commit_version,
+                &table_config,
+                &[],
+                &set_transactions,
+            )?
+            .action;
 
         assert_eq!(sorted_keys(&checkpoint.transactions), expected_inline);
         assert_eq!(
@@ -731,13 +852,13 @@ mod tests {
 
         let new_domain_metadata = DomainMetadata::new("test.domain".to_string(), "new".to_string());
         let new_transaction = SetTransaction::new("app-1".to_string(), 2, None);
-        let checkpoint = manifest.compute_checkpoint_action(
+        let checkpoint = compute_next(
+            &manifest,
             &engine,
-            3,
-            snapshot.table_configuration(),
             std::slice::from_ref(&new_domain_metadata),
             std::slice::from_ref(&new_transaction),
-        )?;
+        )?
+        .action;
 
         assert_eq!(checkpoint.domain_metadata, vec![new_domain_metadata]);
         assert_eq!(checkpoint.transactions, vec![new_transaction]);
@@ -1009,12 +1130,29 @@ mod tests {
                 kept_or_empty(&setup.sidecars, self.sidecars_kept)
             );
         }
+
+        fn expected_source(&self) -> CheckpointEntrySource {
+            if self.sidecars_kept {
+                CheckpointEntrySource::CheckpointAction
+            } else {
+                CheckpointEntrySource::SidecarsInlined
+            }
+        }
+
+        fn expected_sidecars_read(&self) -> u64 {
+            if self.sidecars_read {
+                self.sidecars.len() as u64
+            } else {
+                0
+            }
+        }
     }
 
     // A change is this transaction's change or a log commit after the action. Existing sidecars
     // are kept unless a change touches a key stored in one; then every sidecar of that kind is
     // read and its entries move inline. Sidecars are read only when a change touches a key that
-    // isn't inline. Each entry takes its newest value: this transaction's change, then a commit
+    // isn't inline. A kind reads all of its sidecars or none, and reports `SidecarsInlined` when
+    // it drops them. Each entry takes its newest value: this transaction's change, then a commit
     // after the action, then the action itself; commits before the action are ignored.
     #[rstest]
     #[case::unchanged(BASE)]
@@ -1099,10 +1237,26 @@ mod tests {
         write_manifest_commit(&engine, &table_root, manifest_version, existing)?;
         commit_transaction(&engine, &table_root, &txns.logged, &domains.logged)?;
 
-        let checkpoint = compute_at_latest(&engine, &table_root, &domains.changes, &txns.changes)?;
+        // The logged entries share one commit.
+        let num_logged = u64::from(!txns.logged.is_empty() || !domains.logged.is_empty());
+        let computed = compute_at_latest(&engine, &table_root, &domains.changes, &txns.changes)?;
 
-        txn_row.assert_entries(&checkpoint, &txns);
-        domain_row.assert_entries(&checkpoint, &domains);
+        txn_row.assert_entries(&computed.action, &txns);
+        domain_row.assert_entries(&computed.action, &domains);
+        assert_eq!(computed.txn_source, txn_row.expected_source());
+        assert_eq!(
+            computed.domain_metadata_source,
+            domain_row.expected_source()
+        );
+        assert_eq!(computed.num_log_commits_replayed, num_logged);
+        assert_eq!(
+            computed.num_txn_sidecars_read,
+            txn_row.expected_sidecars_read()
+        );
+        assert_eq!(
+            computed.num_domain_metadata_sidecars_read,
+            domain_row.expected_sidecars_read()
+        );
         Ok(())
     }
 
@@ -1151,7 +1305,7 @@ mod tests {
             commit_transaction(&engine, &table_root, &[], &[log_domain])?;
         }
 
-        let checkpoint = compute_at_latest(&engine, &table_root, &[], &[])?;
+        let checkpoint = compute_at_latest(&engine, &table_root, &[], &[])?.action;
 
         assert_eq!(checkpoint.domain_metadata, [domain("inline", "1")]);
         assert_eq!(
@@ -1194,13 +1348,7 @@ mod tests {
             2048,
             snapshot.clone(),
         );
-        let checkpoint = manifest.compute_checkpoint_action(
-            &engine,
-            2,
-            snapshot.table_configuration(),
-            &dm_changes,
-            &[],
-        )?;
+        let checkpoint = compute_next(&manifest, &engine, &dm_changes, &[])?.action;
 
         assert_eq!(
             checkpoint
@@ -1217,7 +1365,8 @@ mod tests {
     // or by scanning past a partial one.
     #[rstest]
     fn compute_checkpoint_action_reads_entries_without_a_checkpoint(
-        #[values(true, false)] crc_complete: bool,
+        #[values(true, false)] txns_complete: bool,
+        #[values(true, false)] domains_complete: bool,
     ) -> Result<()> {
         let (engine, table_root) = setup_table()?;
         let write = |version, data| write_commit(&engine, &table_root, version, data);
@@ -1238,41 +1387,45 @@ mod tests {
         )?;
 
         let built = Snapshot::builder_for(table_root.clone()).build(&engine)?;
-        let snapshot = if crc_complete {
-            built.write_checksum(&engine)?.1
-        } else {
-            let crc = Arc::new(Crc {
-                version: built.version(),
-                set_transaction_state: SetTransactionState::Partial(Default::default()),
-                domain_metadata_state: DomainMetadataState::Partial(Default::default()),
-                ..Default::default()
-            });
-            Arc::new(Snapshot::new_with_crc(
-                built.log_segment().clone(),
-                built.table_configuration().clone(),
-                Some(crc),
-                true,
-                false,
-            )?)
+        let crc = Crc {
+            version: built.version(),
+            protocol: built.table_configuration().protocol().clone(),
+            metadata: built.table_configuration().metadata().clone(),
+            set_transaction_state: match txns_complete {
+                true => SetTransactionState::Complete(HashMap::from([(
+                    transaction.app_id.clone(),
+                    transaction.clone(),
+                )])),
+                false => SetTransactionState::Partial(Default::default()),
+            },
+            domain_metadata_state: match domains_complete {
+                true => DomainMetadataState::Complete(HashMap::from([(
+                    domain_metadata.domain().to_string(),
+                    domain_metadata.clone(),
+                )])),
+                false => DomainMetadataState::Partial(Default::default()),
+            },
+            ..Default::default()
         };
-        assert!(snapshot.crc_at_version().is_some());
+        let snapshot = Arc::new(Snapshot::new_with_crc(
+            built.log_segment().clone(),
+            built.table_configuration().clone(),
+            Some(Arc::new(crc)),
+            true,
+            false,
+        )?);
+        let manifest = root_manifest(&table_root, "metadata/root-v3.parquet", 1024, snapshot);
+        let computed = compute_next(&manifest, &engine, &[], &[])?;
 
-        let manifest = root_manifest(
-            &table_root,
-            "metadata/root-v3.parquet",
-            1024,
-            snapshot.clone(),
-        );
-        let checkpoint = manifest.compute_checkpoint_action(
-            &engine,
-            3,
-            snapshot.table_configuration(),
-            &[],
-            &[],
-        )?;
-
-        assert_eq!(checkpoint.domain_metadata, [domain_metadata]);
-        assert_eq!(checkpoint.transactions, [transaction]);
+        assert_eq!(computed.action.domain_metadata, [domain_metadata]);
+        assert_eq!(computed.action.transactions, [transaction]);
+        let source = |complete| match complete {
+            true => CheckpointEntrySource::Crc,
+            false => CheckpointEntrySource::Snapshot,
+        };
+        assert_eq!(computed.txn_source, source(txns_complete));
+        assert_eq!(computed.domain_metadata_source, source(domains_complete));
+        assert_eq!(computed.num_log_commits_replayed, 0);
         Ok(())
     }
 
@@ -1298,7 +1451,7 @@ mod tests {
             .get_domain_metadatas_internal(&engine, None)?;
         assert_eq!(domains["d"], domain("d", "active"));
 
-        let checkpoint = compute_at_latest(&engine, &table_root, &[], &[])?;
+        let checkpoint = compute_at_latest(&engine, &table_root, &[], &[])?.action;
 
         assert_eq!(checkpoint.transactions, [txn("app", 10)]);
         assert_eq!(checkpoint.domain_metadata, [domain("d", "active")]);
@@ -1371,12 +1524,23 @@ mod tests {
                 engine.storage_handler().delete(&commit)?;
             }
         }
-        let commit_version = built.version() + 1;
         let manifest = root_manifest(&table_root, "metadata/root-v4.parquet", 1024, snapshot);
-        let table_config = manifest.read_snapshot.table_configuration().clone();
-        let checkpoint =
-            manifest.compute_checkpoint_action(&engine, commit_version, &table_config, &[], &[])?;
+        let computed = compute_next(&manifest, &engine, &[], &[])?;
 
+        let source = |complete| match complete {
+            true => CheckpointEntrySource::Crc,
+            false => CheckpointEntrySource::CheckpointAction,
+        };
+        assert_eq!(computed.txn_source, source(txns_complete));
+        assert_eq!(computed.domain_metadata_source, source(domains_complete));
+        // Both logged entries share the commit after the action.
+        let replayed = if txns_complete && domains_complete {
+            0
+        } else {
+            1
+        };
+        assert_eq!(computed.num_log_commits_replayed, replayed);
+        let checkpoint = computed.action;
         // A type folded from the checkpoint action keeps its sidecars and takes the logged update.
         let keys = |complete| if complete { ["from-crc"] } else { ["inline"] };
         let txn_logged = (!txns_complete).then_some(&logged_txn);
@@ -1404,12 +1568,13 @@ mod tests {
     fn committed_manifest_keeps_sidecars_that_the_next_snapshot_reads() -> Result<()> {
         let (engine, table_root) = setup_table()?;
         let mut existing = minimal_checkpoint_action("metadata/root-v1.parquet", 1)?;
-        existing.txn_sidecars = vec![write_txn_sidecar(
-            &engine,
-            &table_root,
-            "txn.parquet",
-            [txn("kept", 1)],
-        )];
+        // Two txn sidecars and one domain sidecar, so a txn/domain mix-up in the metric shows.
+        existing.txn_sidecars = ["kept", "kept2"]
+            .map(|key| {
+                let name = format!("txn-{key}.parquet");
+                write_txn_sidecar(&engine, &table_root, &name, [txn(key, 1)])
+            })
+            .into();
         existing.domain_metadata_sidecars = vec![write_domain_metadata_sidecar(
             &engine,
             &table_root,
@@ -1419,10 +1584,39 @@ mod tests {
         write_manifest_commit(&engine, &table_root, 1, existing.clone())?;
 
         let root_manifest = manifest_file(&format!("{table_root}metadata/root-v2.parquet"), 1024)?;
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
         commit_on_latest(&engine, &table_root, |transaction| {
             set_entries(transaction, &[txn("new", 2)], &[domain("new", "2")])
                 .with_root_manifest_file(root_manifest)
         })?;
+
+        let events = reporter.events();
+        let computed = events
+            .iter()
+            .find_map(|event| match event {
+                MetricEvent::CheckpointActionComputed(e) => Some(e),
+                _ => None,
+            })
+            .expect("a checkpoint action computed event");
+        let commit_id = events.iter().find_map(|event| match event {
+            MetricEvent::TransactionCommitSuccess(e) => Some(e.ctx.operation_id),
+            _ => None,
+        });
+        assert_eq!(Some(computed.operation_id), commit_id);
+        assert_eq!(computed.commit_version, 2);
+        assert_eq!(computed.txn_source, CheckpointEntrySource::CheckpointAction);
+        assert_eq!(
+            computed.domain_metadata_source,
+            CheckpointEntrySource::CheckpointAction
+        );
+        assert_eq!(computed.num_log_commits_replayed, 0);
+        assert_eq!(computed.table_type, TableType::PathBased);
+        assert_eq!(computed.num_txn_sidecars_kept, 2);
+        assert_eq!(computed.num_domain_metadata_sidecars_kept, 1);
+        // `new` isn't inline, so every sidecar is read to check whether it holds `new`.
+        assert_eq!(computed.num_txn_sidecars_read, 2);
+        assert_eq!(computed.num_domain_metadata_sidecars_read, 1);
 
         let snapshot = Snapshot::builder_for(table_root.clone()).build(&engine)?;
         let checkpoint = snapshot
@@ -1436,7 +1630,7 @@ mod tests {
         let app_ids = snapshot.get_app_id_versions(&engine)?;
         assert_eq!(
             sorted_keys(&app_ids.into_values().collect_vec()),
-            ["kept", "new"]
+            ["kept", "kept2", "new"]
         );
         let domains = snapshot
             .reader()
