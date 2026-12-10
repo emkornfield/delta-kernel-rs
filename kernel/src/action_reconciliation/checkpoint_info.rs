@@ -627,6 +627,7 @@ mod tests {
         let exec = SyncPlanExecutor::new(Some(store));
         let info = CheckpointInfo::resolve(&exec, snapshot.log_segment())
             .unwrap()
+            .result
             .unwrap();
         assert!(info.sidecars.is_empty());
     }
