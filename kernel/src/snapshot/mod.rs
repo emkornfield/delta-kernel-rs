@@ -517,6 +517,9 @@ impl Snapshot {
         &self,
         engine: &dyn Engine,
     ) -> KernelResult<Option<Version>> {
+        if self.log_segment.checkpoint_version.is_none() {
+            return Ok(None);
+        }
         Ok(self
             .resolved_checkpoint_action(engine)?
             .and_then(|resolved| match &resolved.source {
